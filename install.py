@@ -35,6 +35,9 @@ HOSTS = {
     # .opencode/skills per project); ~/.config/opencode/skills is its native
     # global location.
     "opencode": ("~/.config/opencode/skills", False),
+    # Not confirmed against official documentation: pass --dir if yours differs.
+    "qoder": ("~/.qoder/skills", False),
+    "antigravity": ("~/.gemini/antigravity-cli/skills", False),
 }
 
 

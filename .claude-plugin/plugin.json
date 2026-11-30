@@ -1,12 +1,12 @@
 {
   "name": "trident-loop",
-  "description": "Cross-provider development loop: an independent provider reviews the plan, the selected builder implements, and another provider inspects the final code. Supports Claude Code, Codex, Kimi Code, DeepSeek Harness and qwen-code.",
-  "version": "0.11.0",
+  "description": "Cross-provider development loop: an independent provider reviews the plan, the selected builder implements, and another provider inspects the final code. Supports Claude Code, Codex, Kimi Code, DeepSeek Harness, qwen-code, Qoder CLI and Antigravity CLI.",
+  "version": "0.12.0",
   "author": {
     "name": "Rogerio Trani"
   },
   "homepage": "https://github.com/RogerioTrani/trident-loop",
   "repository": "https://github.com/RogerioTrani/trident-loop",
   "license": "MIT",
-  "keywords": ["claude", "codex", "kimi", "deepseek", "qwen", "plan-review", "cross-provider", "code-review", "skills"]
+  "keywords": ["claude", "codex", "kimi", "deepseek", "qwen", "qoder", "antigravity", "plan-review", "cross-provider", "code-review", "skills"]
 }

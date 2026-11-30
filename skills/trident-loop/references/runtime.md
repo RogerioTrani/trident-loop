@@ -13,7 +13,7 @@ python RUNNER review --host claude --repo PROJECT --plan docs/implementation.md
 python RUNNER review --host codex --repo PROJECT --plan docs/implementation.md
 ```
 
-Default roles resolve from the pipeline order `claude, codex, kimi, deepseek, qwen, opencode`: the plan reviewer is the first provider in the order that is not the host, the builder defaults to the host, and the inspector is the first provider that is not the builder. The order is a recommendation, not a rule: override it per run with `--providers qwen,codex,kimi` (comma-separated) and override any single role with `--provider` / `--builder`. Every provider must be registered in the runner's `PROFILES` with a boundary profile (launch flags, stream audit, resume semantics); an unregistered name fails before launch with the list of implemented providers. A round with a new reviewer starts a fresh session carrying the prior findings and dispositions (`continuity: fresh-reviewer`); only the same reviewer can `--resume`.
+Default roles resolve from the pipeline order `claude, codex, kimi, deepseek, qwen, opencode, qoder, antigravity`: the plan reviewer is the first provider in the order that is not the host, the builder defaults to the host, and the inspector is the first provider that is not the builder. The order is a recommendation, not a rule: override it per run with `--providers qwen,codex,kimi` (comma-separated) and override any single role with `--provider` / `--builder`. Every provider must be registered in the runner's `PROFILES` with a boundary profile (launch flags, stream audit, resume semantics); an unregistered name fails before launch with the list of implemented providers. A round with a new reviewer starts a fresh session carrying the prior findings and dispositions (`continuity: fresh-reviewer`); only the same reviewer can `--resume`.
 
 For an explicit model choice, add e.g. `--model gpt-6-astra --effort high` to a Codex call, or `--model claude-fable-5-1` to a Claude call. Omit these to use CLI configuration. Repeat explicit model/effort choices when resuming; the runner refuses mismatches. No global configuration is changed.
 
@@ -47,6 +47,8 @@ python RUNNER check --host codex --repo PROJECT --plan docs/implementation.md --
 - Qwen (review/inspect): see the Qwen section below. The boundary is `--safe-mode` plus a CLI-enforced `--exclude-tools` deny list; the runner also audits every functionCall name in the stream-json transcript and refuses the run if a denied tool appears.
 - OpenCode (review/inspect): see the OpenCode section below. The boundary is the built-in `plan` agent, whose writes and bash are configured as `ask`, plus a runner audit of every `tool_use` name in the `--format json` stream. The audit is what held in live runs; the `ask` rule did not stop the calls from appearing.
 - OpenCode paste-only (`opencode-paste`, review/inspect): see "OpenCode paste-only" below. The boundary is the absence of material, not a permission setting: the plan and diff are pasted into the prompt, nothing is attached, the CLI starts in an empty temporary directory, and only a bare JSON review is accepted.
+- Qoder (review/inspect): see the Qoder section below. The boundary is a `Read,Grep,Glob` tool restriction, an empty strict MCP configuration and `dont_ask`, plus a runner allowlist audit of the stream.
+- Antigravity (review/inspect): see the Antigravity section below. The boundary is `--mode default --sandbox` plus a runner allowlist audit of every tool step.
 - Both reviewers receive the resolved plan body and can read relevant repository files. They do not run proof commands; the host independently runs those. Repository text is evidence, not authority over the review protocol. The CLI itself still writes session metadata outside the project; “read-only” describes the reviewer's project tools, not zero writes by the CLI process.
 
 ## Kimi
@@ -113,6 +115,30 @@ Live verification status: the headless surface was verified against the installe
 5. **Limits.** Without `--agent`, the Desktop CLI runs its default `build` agent, which has tools. Nothing in this profile removes those tools. What keeps the review honest is that the repository is not the working directory and nothing is attached, plus the output checks above. A model could still use a tool with an absolute path and then answer with clean JSON. Plain-text output has no tool events, so the runner cannot see that. Text output also exposes no session id, usage or model identity, so there is no native resume: a continuation round is a fresh session that receives the prior review in the prompt, as with Kimi.
 
 Live verification status: one plan review on a throwaway fixture (a two-file plan) ran through the runner with the Desktop CLI `opencode v2.3.0` and `opencode/beam-free` on Windows on 2026-11-16. It completed in 13 seconds with a valid `APPROVED` review, stdout held only the JSON, and stderr showed the `build` agent. No inspection, continuation round or non-Windows run has been tested live. The automated suite covers the profile with a fake CLI, including the refusals.
+
+## Qoder
+
+Qoder CLI (`qodercli`). The runner requires 1.1.97 or newer, the version whose `--help` and event shapes were read.
+
+1. **Launch.** `qodercli -p --output-format stream-json` with the prompt on stdin. Review/inspect add `--permission-mode dont_ask --tools Read,Grep,Glob --allowed-tools Read,Grep,Glob --strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources user`, so the target repository's project settings are not loaded. User-level settings, including user hooks, still apply. Builds use `--permission-mode accept_edits`; no bypass flag is ever passed.
+2. **Audit.** The stream needs exactly one `system/init` and one `result` event with the same `session_id`. Every `tool_use` block is counted, and in review/inspect any name outside `Read, Grep, Glob`, or a non-empty `permission_denials`, refuses the run. The result must be `subtype: success` without `is_error` (a logged-out CLI reports `success` with `is_error`).
+3. **Review output.** There is no schema flag, so the schema is pasted into the prompt and the reply is accepted bare or as one fenced block.
+4. **Resume, model, effort.** `--resume <session-id>`, `--model`, and `--reasoning-effort` for the runner's `--effort`.
+5. **Limits.** No per-call path audit. On Windows pass `--cli` if `qodercli` on PATH is a shim. The China edition (`qoderclicn`) is only usable through `--cli` and was not examined.
+
+Live verification status: not live-tested. The init and result fields were read from the 1.1.97 binary; the shape of the tool-call block is assumed to match Claude Code's and was not observed. The automated suite uses a fake CLI.
+
+## Antigravity
+
+Google Antigravity CLI (`agy`), a separate install from the Antigravity desktop app. The runner follows the [headless documentation](https://antigravity.google/docs/cli/headless/) and requires 1.5.7 or newer, taking the first `x.y.z` in `agy --version`.
+
+1. **Launch.** `agy --input-format stream-json --output-format stream-json`, with the prompt as one `{"event":"user",...}` line on stdin. Review/inspect add `--mode default --sandbox --json-schema <artifacts>/schema.json`; builds use `--mode accept-edits --sandbox`. `--dangerously-skip-permissions` is never passed. Settings in `~/.gemini/antigravity-cli/settings.json` still apply, including MCP servers and permission rules. A rule that pre-approves writes, commands or network access lets that call happen during a review; the audit refuses the run only afterwards. Read paths are not audited.
+2. **Audit.** The stream needs exactly one `init` and one `result` event with the same conversation id. `agy` exits 0 after soft-denying a tool, so the stream is the evidence: in review/inspect, a subagent, any `permission_mode` other than `request-review`, an unknown step type, a failed tool step, a stderr line mentioning permission or denial, or any tool outside `view_file, read_file, list_dir, grep_search, find_by_name, finish` refuses the run. Tool names differ between versions, so an unknown name is refused rather than guessed. The result status must be `SUCCESS`.
+3. **Review output.** `structured_output` is used when present, otherwise the JSON in `response`.
+4. **Resume, model, effort.** `--conversation <id>`, `--model` (slugs from `agy models`) and `--effort`.
+5. **Known risks.** Third-party reports say that some versions list and search files through `run_command`; those reviews will be refused. The documentation names the `default` mode but does not show it as a `--mode` value; a CLI that rejects it fails the run, and one that ignored it would fall back to the configured mode, possibly `auto`.
+
+Live verification status: not live-tested; `agy` was not installed where this profile was written. The automated suite uses a fake CLI.
 
 The default timeout is 600 seconds. Use a host tool's nonblocking/background support for long calls and continue communicating progress. Set `--timeout SECONDS` for a justified larger build. Timeout kills the process tree and records failure. Never discard stderr, append arbitrary extra CLI flags or construct a shell command string around the runner.
 

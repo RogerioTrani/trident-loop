@@ -6,9 +6,9 @@
   "plugins": [
     {
       "name": "trident-loop",
-      "description": "Cross-provider development loop: independent plan review, delegated build, and independent final inspection across Claude Code, Codex, Kimi Code, DeepSeek Harness and qwen-code.",
+      "description": "Cross-provider development loop: independent plan review, delegated build, and independent final inspection across Claude Code, Codex, Kimi Code, DeepSeek Harness, qwen-code, Qoder CLI and Antigravity CLI.",
       "category": "development",
-      "tags": ["plan-review", "cross-provider", "code-review", "claude", "codex", "kimi", "deepseek", "qwen"],
+      "tags": ["plan-review", "cross-provider", "code-review", "claude", "codex", "kimi", "deepseek", "qwen", "qoder", "antigravity"],
       "source": "./"
     }
   ]
