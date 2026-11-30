@@ -1409,11 +1409,18 @@ if mode in ("name_mismatch", "tool_error"):
         "name": "view_file", "error": {"type": "denied", "message": "no"}}
     emit({"event": "step_update", "step_update": {"step_index": 6, "step_type": "tool",
           "tool_name": "view_file", "tool_info": info}})
+if mode in ("missing_file", "only_missing"):
+    emit({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 7,
+          "state": "ERROR", "step_type": "tool", "tool_name": "read_file", "tool_info": {
+              "name": "read_file", "error": {"type": "TOOL_ERROR", "message": "file does not exist"}}}})
 if mode == "stderr_notice":
     print("tool run_command requires permission; it was denied", file=sys.stderr)
 tool = {"denied_tool": "run_command", "unknown_tool": "brand_new_tool",
         "ok_build": "run_command"}.get(mode, "view_file")
-for state in ("ACTIVE", "DONE"):
+for kind in ("system_message", "finish"):
+    emit({"event": "step_update", "step_update": {"conversation_id": cid, "step_type": kind,
+          "state": "DONE", "step_index": 90 if kind == "finish" else 91}})
+for state in (() if mode in ("no_reads", "only_missing") else ("ACTIVE", "DONE")):
     emit({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 1,
           "state": state, "step_type": "tool", "tool_name": tool}})
 if mode == "subagent":
@@ -1600,7 +1607,7 @@ class AntigravityTests(_FakeCliHarness, unittest.TestCase):
         self.assertEqual(record["tool_calls"], {"view_file": 1})
         argv = self.fake_argv()
         self.assertEqual(argv[:8], ["--input-format", "stream-json", "--output-format", "stream-json",
-                                    "--mode", "default", "--sandbox", "--json-schema"])
+                                    "--mode", "plan", "--sandbox", "--json-schema"])
         self.assertEqual(Path(argv[8]), Path(record["artifacts"]) / "schema.json")
         self.assertEqual(len(argv), 9)
         raw = self.stdin_out.read_bytes()
@@ -1608,6 +1615,8 @@ class AntigravityTests(_FakeCliHarness, unittest.TestCase):
         self.assertTrue(raw.endswith(b"\n"))
         envelope = json.loads(raw)
         self.assertEqual(envelope["event"], "user")
+        self.assertIn("REPO ROOT (absolute): ", envelope["message"]["content"])
+        self.assertIn("Never use run_command", envelope["message"]["content"])
         prompt = (Path(record["artifacts"]) / "prompt.txt").read_bytes().decode("utf-8")
         # Text-mode writes on Windows turn the plan's CRLF into CR CR LF in prompt.txt.
         self.assertEqual(envelope["message"]["content"].replace("\r", ""), prompt.replace("\r", ""))
@@ -1675,6 +1684,21 @@ class AntigravityTests(_FakeCliHarness, unittest.TestCase):
         os.environ["FAKE_VERSION"] = "agy 1.5.7"
         code, record, err = self.review()
         self.assertEqual(code, 0, err)
+
+    def test_review_that_read_no_file_is_refused(self):
+        for mode in ("no_reads", "only_missing"):
+            with self.subTest(mode):
+                self.assert_refused(mode, "read no repository file")
+
+    def test_probing_a_missing_file_is_accepted(self):
+        code, record, err = self.review(mode="missing_file")
+        self.assertEqual(code, 0, record and record.get("error"))
+        self.assertEqual(record["tool_calls"], {"view_file": 1, "read_file": 1})
+
+    def test_build_prompt_does_not_forbid_commands(self):
+        code, record, err = self.build()
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("run_command", self.stdin_out.read_text(encoding="utf-8"))
 
     def test_build_accepts_commands(self):
         code, record, err = self.build()
