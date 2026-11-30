@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/RogerioTrani/trident-loop/actions/workflows/ci.yml/badge.svg)](https://github.com/RogerioTrani/trident-loop/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-trident-loop is a skill for coding-agent CLIs. You write a plan with the agent you are already talking to. A different provider reviews it and has to back each finding with evidence, a builder you choose implements it, and a fresh session of another provider inspects the final diff. It works with six CLIs: Claude Code, Codex, Kimi Code, DeepSeek Harness, qwen-code and OpenCode.
+trident-loop is a skill for coding-agent CLIs. You write a plan with the agent you are already talking to. A different provider reviews it and has to back each finding with evidence, a builder you choose implements it, and a fresh session of another provider inspects the final diff. It works with eight CLIs: Claude Code, Codex, Kimi Code, DeepSeek Harness, qwen-code, OpenCode, Qoder CLI and Antigravity CLI.
 
 It is adapted from [chaseai-yt/claudex-loop](https://github.com/chaseai-yt/claudex-loop) (MIT), which supports two providers, Claude and Codex.
 
@@ -33,11 +33,13 @@ Each model family has its own blind spots, and a review only counts when the rev
 | DeepSeek | `dsh` | best-effort¹ | yes | yes | `DSH_PERMISSION_MODE=read-only` sandbox preset | Not live-tested |
 | Qwen | `qwen` | yes | yes | yes | `--safe-mode` + `--exclude-tools` + audited stream | Not live-tested |
 | OpenCode | `opencode` | yes | yes | yes | `plan` agent + audited stream | Live runs refused by the audit (tool calls); no completed review |
+| Qoder | `qoder` | yes | yes | yes | read-only tool list + audited stream | Not live-tested |
+| Antigravity | `antigravity` | yes | yes | yes | `default` mode + sandbox + audited stream | Not live-tested |
 | OpenCode paste-only | `opencode-paste` | no | yes | no | prompt-only: plan and diff pasted, empty cwd, JSON-only reply | One live plan review (Desktop CLI, beam-free, Windows) |
 
 ¹ dsh has no native skill directory. To host the loop there, point an `AGENTS.md` at the skill (see below); otherwise use DeepSeek only as reviewer, builder or inspector.
 
-Default roles come from the pipeline order claude → codex → kimi → deepseek → qwen → opencode. The reviewer is the first provider that is not the host, the builder is the host, and the inspector is the first provider that is not the builder. You can override any of them (see "Role dialogue" below).
+Default roles come from the pipeline order claude → codex → kimi → deepseek → qwen → opencode → qoder → antigravity. The reviewer is the first provider that is not the host, the builder is the host, and the inspector is the first provider that is not the builder. You can override any of them (see "Role dialogue" below).
 
 The runner registers each provider with an explicit boundary profile, and an unknown provider name fails before anything launches. To add another CLI, implement one profile (launch flags, stream parsing, resume semantics) in `skills/trident-loop/scripts/runner.py`.
 
@@ -49,7 +51,7 @@ The quickest route is the [`skills` CLI](https://github.com/vercel-labs/skills).
 npx skills add RogerioTrani/trident-loop -g
 ```
 
-Add `@v0.11.0` after the repository name to pin a release, `-a claude-code codex` to choose the agents yourself, and `--copy` for copies instead of symlinks. `npx skills update -g` updates the skill later, and `npx skills remove trident-loop -g` removes it. Set `DISABLE_TELEMETRY=1` to turn off the CLI's anonymous usage data. It covers Claude Code, Codex, Kimi Code, OpenCode and qwen-code, but not DeepSeek Harness (see below). It can also put the skill in agents that are not trident-loop providers, such as Pi. The runner refuses those as `--host`, so run the loop from one of the six providers. It needs Node.js. The install routes below need only Python or the agent's own plugin system.
+Add `@v0.11.0` after the repository name to pin a release, `-a claude-code codex` to choose the agents yourself, and `--copy` for copies instead of symlinks. `npx skills update -g` updates the skill later, and `npx skills remove trident-loop -g` removes it. Set `DISABLE_TELEMETRY=1` to turn off the CLI's anonymous usage data. For the trident-loop providers it covers Claude Code, Codex, Kimi Code, OpenCode and qwen-code, but not DeepSeek Harness (see below); Qoder and Antigravity support in that tool was not checked. It can also put the skill in agents that are not trident-loop providers, such as Pi. The runner refuses those as `--host`, so run the loop from one of the eight providers. It needs Node.js. The install routes below need only Python or the agent's own plugin system.
 
 The same checkout also installs into each CLI through that CLI's own plugin mechanism.
 
@@ -88,7 +90,9 @@ OpenCode: install the skill into a directory opencode searches (`.opencode/skill
 python install.py --host opencode        # copies into ~/.config/opencode/skills
 ```
 
-Any host, by hand: `python install.py --host claude|codex|kimi|qwen|opencode [--dir PATH] [--link]`. The default directories for `claude` (`~/.claude/skills`) and `codex` (`~/.agents/skills`) are verified. The ones for `kimi`, `qwen` and `opencode` are guesses, so for those use the plugin or extension route, or pass `--dir`.
+Qoder CLI and Antigravity CLI: copy the skill with `python install.py --host qoder` or `--host antigravity`.
+
+Any host, by hand: `python install.py --host claude|codex|kimi|qwen|opencode|qoder|antigravity [--dir PATH] [--link]`. The default directories for `claude` (`~/.claude/skills`) and `codex` (`~/.agents/skills`) are verified. The ones for `kimi`, `qwen`, `opencode`, `qoder` and `antigravity` are guesses, so for those use the plugin or extension route, or pass `--dir`.
 
 Every provider you delegate to must be installed and signed in. The loop never calls a hosted API itself. The shared runner needs Python 3.10 or newer and has no pip dependencies.
 
@@ -111,7 +115,7 @@ trident this tax-calculation module, reviewer=qwen, rounds=8
 | `plan` / `log` | `PLAN.md` / `PLAN-REVIEW-LOG.md` | Plan path and append-only decision log |
 | `builder` | host | Provider implementing the plan |
 | `reviewer` | pipeline default | Chosen per round; swappable between rounds |
-| `providers` / `PROVIDER_ORDER` | `claude,codex,kimi,deepseek,qwen,opencode` | Pipeline used to resolve default roles |
+| `providers` / `PROVIDER_ORDER` | `claude,codex,kimi,deepseek,qwen,opencode,qoder,antigravity` | Pipeline used to resolve default roles |
 | `rounds` / `MAX_ROUNDS` | `5` | Default round budget; user extension is honored and recorded |
 | `inspect` | `on` | Final independent inspection; `off` is an explicit, logged opt-out |
 
@@ -143,7 +147,7 @@ Yes. `mode=review` loads your plan, asks only about material gaps and goes strai
 
 ### How is trident-loop different from claudex-loop?
 
-[claudex-loop](https://github.com/chaseai-yt/claudex-loop) runs the same plan, review, build and inspect loop with two providers, Claude and Codex. trident-loop keeps that loop and adds a provider registry with a permission boundary per CLI, so Kimi Code, DeepSeek Harness, qwen-code and OpenCode can also plan, review, build or inspect.
+[claudex-loop](https://github.com/chaseai-yt/claudex-loop) runs the same plan, review, build and inspect loop with two providers, Claude and Codex. trident-loop keeps that loop and adds a provider registry with a permission boundary per CLI, so Kimi Code, DeepSeek Harness, qwen-code, OpenCode, Qoder and Antigravity can also plan, review, build or inspect.
 
 ### Is build mode safe?
 
@@ -151,7 +155,7 @@ Review and inspection are read-only. Build mode lets the builder edit files and 
 
 ### Which providers have been tested against the real CLI?
 
-Claude Code and Codex were live-tested in the upstream baseline. For Kimi Code the CLI surface was checked against the installed binary, but no full review has run yet. OpenCode ran two live plan reviews under its `plan` agent. The model called `bash` and read files in both, and the runner refused both runs, so no OpenCode review has completed on that path. The paste-only profile, `opencode-paste`, completed one live plan review on a throwaway plan with the OpenCode Desktop CLI and the free `opencode/beam-free` model on Windows. Its inspection path has not run live. DeepSeek Harness and qwen-code have not been live-tested. The automated tests cover every profile with fake CLIs. The "Live verification" column above and `references/runtime.md` have the details.
+Claude Code and Codex were live-tested in the upstream baseline. For Kimi Code the CLI surface was checked against the installed binary, but no full review has run yet. OpenCode ran two live plan reviews under its `plan` agent. The model called `bash` and read files in both, and the runner refused both runs, so no OpenCode review has completed on that path. The paste-only profile, `opencode-paste`, completed one live plan review on a throwaway plan with the OpenCode Desktop CLI and the free `opencode/beam-free` model on Windows. Its inspection path has not run live. DeepSeek Harness, qwen-code, Qoder CLI and Antigravity CLI have not been live-tested. The automated tests cover every profile with fake CLIs. The "Live verification" column above and `references/runtime.md` have the details.
 
 ## Development
 
@@ -173,4 +177,4 @@ Review and inspection are read-only. In build mode the builder can edit files an
 
 ## Disclaimer
 
-This project is not affiliated with, endorsed by or sponsored by Anthropic, OpenAI, Moonshot AI, DeepSeek, Alibaba, the Qwen team or the OpenCode project. Product names are trademarks of their owners. You are responsible for the CLIs you install and the code you run, so read each provider's permission boundary in `references/runtime.md` before you delegate work.
+This project is not affiliated with, endorsed by or sponsored by Anthropic, OpenAI, Moonshot AI, DeepSeek, Alibaba, the Qwen team, the OpenCode project, Qoder or Google. Product names are trademarks of their owners. You are responsible for the CLIs you install and the code you run, so read each provider's permission boundary in `references/runtime.md` before you delegate work.

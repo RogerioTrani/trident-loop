@@ -22,7 +22,8 @@ import uuid
 # list only after its boundary profile lands in PROFILES; a registered CLI
 # without a profile fails fast instead of falling back to another provider's
 # launch path.
-DEFAULT_PROVIDER_ORDER = ("claude", "codex", "kimi", "deepseek", "qwen", "opencode")
+DEFAULT_PROVIDER_ORDER = ("claude", "codex", "kimi", "deepseek", "qwen", "opencode",
+                          "qoder", "antigravity")
 # Kimi has no per-call flags for effort, permission mode or structured output,
 # so the review/inspection tool surface is enforced by an agent-file allowlist
 # and every tool call is audited from the stream-json transcript.
@@ -50,6 +51,13 @@ OPENCODE_DENIED_TOOLS = ("bash", "write", "edit", "patch", "webfetch",
 # reply must be the JSON review alone. OPENCODE_CONFIG_CONTENT permission denies
 # are not relied on: they were observed not to stop a tool call.
 OPENCODE_PASTE_MODEL = "opencode/beam-free"
+# qoder and antigravity review/inspect: the stream audit is an allowlist, so a
+# renamed or new tool refuses the run. agy tool names differ between versions;
+# both the older and the newer read names are listed.
+QODER_REVIEW_TOOLS = ("Read", "Grep", "Glob")
+ANTIGRAVITY_REVIEW_TOOLS = ("view_file", "read_file", "list_dir", "grep_search",
+                            "find_by_name", "finish")
+ANTIGRAVITY_STEP_TYPES = ("user_input", "agent_response", "checkpoint", "tool")
 REVIEW_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {
@@ -982,6 +990,210 @@ def _parse_opencode_paste_result(mode: str, run_dir: Path, expected_session=None
             "session_note": "Plain-text output exposes no session id, usage or model identity."}
 
 
+class AuditedParseError(RunError):
+    """A refused qoder or antigravity run still keeps its tool audit in the record."""
+
+    def __init__(self, message: str, partial: dict):
+        super().__init__(message)
+        self.partial = partial
+
+
+def _json_lines(run_dir: Path, label: str) -> list[dict]:
+    stdout = (run_dir / "stdout.txt").read_text(encoding="utf-8", errors="replace")
+    try:
+        events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+    except json.JSONDecodeError as exc:
+        raise RunError(f"{label} stream-json contains a non-JSON line.") from exc
+    if any(not isinstance(e, dict) for e in events):
+        raise RunError(f"{label} stream-json contains a non-object event.")
+    return events
+
+
+def _qoder_command(mode: str, run_dir: Path, model=None, effort=None, session=None) -> list[str]:
+    # qodercli 1.1.97 --help: -p reads the prompt from stdin; --tools restricts the
+    # built-in tools. Review keeps the repository's project settings (and their
+    # hooks) out by loading only user settings, with no MCP server.
+    args = ["-p", "--output-format", "stream-json", "--permission-mode",
+            "accept_edits" if mode == "build" else "dont_ask"]
+    if mode != "build":
+        tools = ",".join(QODER_REVIEW_TOOLS)
+        args += ["--tools", tools, "--allowed-tools", tools, "--strict-mcp-config",
+                 "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "user"]
+    if session:
+        args += ["--resume", session]
+    if model:
+        args += ["--model", model]
+    if effort:
+        args += ["--reasoning-effort", effort]
+    return args
+
+
+def _qoder_info(mode: str) -> dict:
+    if mode == "build":
+        return {"permission_mode": "accept_edits"}
+    return {"permission_mode": "dont_ask", "allowed_tools": list(QODER_REVIEW_TOOLS),
+            "strict_mcp_config": True, "setting_sources": "user"}
+
+
+def _parse_qoder_result(mode: str, run_dir: Path, expected_session=None, repo: str = "",
+                        roots: list[str] | None = None, session_store: str | None = None) -> dict:
+    """Parse qodercli stream-json (Claude-style events) and audit every tool_use block."""
+    events = _json_lines(run_dir, "qoder")
+    inits = [e for e in events if e.get("type") == "system" and e.get("subtype") == "init"]
+    results = [e for e in events if e.get("type") == "result"]
+    if len(inits) != 1 or len(results) != 1:
+        raise RunError("Missing or ambiguous qoder init/result event.")
+    result = results[0]
+    session = inits[0].get("session_id")
+    if not isinstance(session, str) or not session or result.get("session_id") != session:
+        raise RunError("qoder exposed no consistent session id.")
+    if expected_session and session != expected_session:
+        raise RunError("qoder resumed a different session; refusing its result.")
+    tool_calls: dict[str, int] = {}
+    for event in events:
+        blocks = [event]
+        if event.get("type") == "assistant":
+            blocks = (event.get("message") or {}).get("content") or []
+        for block in blocks:
+            if isinstance(block, dict) and str(block.get("type", "")).endswith("tool_use"):
+                name = str(block.get("name") or "unnamed")
+                tool_calls[name] = tool_calls.get(name, 0) + 1
+    partial = {"session_id": session, "usage": result.get("usage"), "observed_models": [],
+               "tool_calls": tool_calls, "permission_denials": result.get("permission_denials", []),
+               "total_cost_usd": result.get("total_cost_usd")}
+    denied = [] if mode == "build" else sorted(set(tool_calls) - set(QODER_REVIEW_TOOLS))
+    if denied:
+        partial["tool_denials"] = denied
+        raise AuditedParseError("qoder called tools outside the allowlist: "
+                                + ", ".join(denied) + ". Refusing the run.", partial)
+    if result.get("subtype") != "success" or result.get("is_error"):
+        raise AuditedParseError("qoder did not finish successfully; inspect the captured diagnostics.",
+                                partial)
+    if mode != "build" and result.get("permission_denials"):
+        raise AuditedParseError("qoder denied a permission during the review, so a call went past "
+                                "the read-only tools. Refusing the run.", partial)
+    text = result.get("result")
+    if not isinstance(text, str) or not text.strip():
+        raise AuditedParseError("qoder returned no result text.", partial)
+    if mode != "build":
+        try:
+            value = validate_review(parse_kimi_json(text))
+        except RunError as exc:
+            raise AuditedParseError(f"The qoder review is not valid: {exc}", partial) from exc
+    else:
+        value = text
+    return {"response": value, **partial}
+
+
+def _antigravity_command(mode: str, run_dir: Path, model=None, effort=None, session=None) -> list[str]:
+    # antigravity.google/docs/cli/headless: the prompt arrives on stdin as one
+    # stream-json line, which requires stream-json output too.
+    args = ["--input-format", "stream-json", "--output-format", "stream-json",
+            "--mode", "accept-edits" if mode == "build" else "default", "--sandbox"]
+    if mode != "build":
+        args += ["--json-schema", str(run_dir / "schema.json")]
+    if session:
+        args += ["--conversation", session]
+    if model:
+        args += ["--model", model]
+    if effort:
+        args += ["--effort", effort]
+    return args
+
+
+def _antigravity_stdin(prompt: str) -> str:
+    return json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+
+
+def _antigravity_info(mode: str) -> dict:
+    if mode == "build":
+        return {"mode": "accept-edits", "sandbox": True}
+    return {"mode": "default", "sandbox": True, "allowed_tools": list(ANTIGRAVITY_REVIEW_TOOLS)}
+
+
+def _parse_antigravity_result(mode: str, run_dir: Path, expected_session=None, repo: str = "",
+                              roots: list[str] | None = None,
+                              session_store: str | None = None) -> dict:
+    """Parse agy stream-json and audit every tool step.
+
+    agy exits 0 after soft-denying a tool, so the stream is the evidence: any
+    tool step or subagent outside the allowlist refuses a review.
+    """
+    events = _json_lines(run_dir, "antigravity")
+    inits = [e for e in events if e.get("event") == "init"]
+    results = [e for e in events if e.get("event") == "result"]
+    if len(inits) != 1 or len(results) != 1:
+        raise RunError("Missing or ambiguous antigravity init/result event.")
+    result = results[0].get("result") or {}
+    session = inits[0].get("conversation_id")
+    if not isinstance(session, str) or not session or result.get("conversation_id") != session:
+        raise RunError("antigravity exposed no consistent conversation id.")
+    if expected_session and session != expected_session:
+        raise RunError("antigravity continued a different conversation; refusing its result.")
+    steps: dict = {}  # step_index -> tool name; ACTIVE and DONE describe the same call
+    problems: list[str] = []  # anything that could hide tool activity from a review
+    for position, event in enumerate(events):
+        if event.get("event") != "step_update":
+            continue
+        step = event.get("step_update") or {}
+        kind = step.get("step_type")
+        info = step.get("tool_info") or {}
+        if step.get("subagent_info") or kind == "subagent":
+            name = "subagent"
+        else:
+            if kind not in ANTIGRAVITY_STEP_TYPES:
+                problems.append(f"unknown step type {kind!r}")
+            names = {str(n) for n in (step.get("tool_name"), info.get("name")) if n}
+            if len(names) > 1:
+                problems.append("a step with two different tool names")
+            if info.get("error"):
+                problems.append("a failed tool step")
+            if not (names or info or kind == "tool"):
+                continue
+            name = str(step.get("tool_name") or info.get("name") or "unnamed")
+        steps[(step.get("conversation_id"), step.get("step_index", position), name)] = name
+    tool_calls: dict[str, int] = {}
+    for name in steps.values():
+        tool_calls[name] = tool_calls.get(name, 0) + 1
+    partial = {"session_id": session, "usage": result.get("usage"), "observed_models": [],
+               "tool_calls": tool_calls,
+               "session_note": "agy exposes the conversation id but no observed model field."}
+    if mode != "build":
+        permission = (inits[0].get("init") or {}).get("permission_mode")
+        if permission != "request-review":
+            raise AuditedParseError(f"antigravity ran with permission_mode {permission!r}, not "
+                                    "request-review; refusing the review.", partial)
+        denied = sorted(set(tool_calls) - set(ANTIGRAVITY_REVIEW_TOOLS))
+        if denied:
+            partial["tool_denials"] = denied
+            raise AuditedParseError("antigravity called tools outside the allowlist: "
+                                    + ", ".join(denied) + ". Refusing the run.", partial)
+        stderr = run_dir / "stderr.txt"
+        if stderr.is_file() and re.search(r"permission|denied",
+                                          stderr.read_text(encoding="utf-8", errors="replace"), re.I):
+            problems.append("a permission notice on stderr")
+        if problems:
+            raise AuditedParseError("antigravity review refused: " + "; ".join(sorted(set(problems)))
+                                    + ".", partial)
+    if result.get("status") != "SUCCESS":
+        raise AuditedParseError("antigravity did not finish successfully; inspect the captured "
+                                "diagnostics.", partial)
+    text = result.get("response")
+    if mode != "build":
+        try:
+            value = result.get("structured_output")
+            if not isinstance(value, dict):
+                value = parse_kimi_json(text if isinstance(text, str) else "")
+            value = validate_review(value)
+        except RunError as exc:
+            raise AuditedParseError(f"The antigravity review is not valid: {exc}", partial) from exc
+    else:
+        if not isinstance(text, str) or not text.strip():
+            raise AuditedParseError("antigravity returned an empty final response.", partial)
+        value = text
+    return {"response": value, **partial}
+
+
 # Boundary profiles: a provider enters the loop only with an explicit profile
 # pinning how the runner launches it (read-only review vs build), how its
 # stream is parsed and audited, and its resume semantics. There is no implicit
@@ -1080,6 +1292,37 @@ PROFILES: dict[str, dict] = {
         "command": _opencode_paste_command,
         "parse": _parse_opencode_paste_result,
         "info": _opencode_paste_info,
+    },
+    "qoder": {
+        # Qoder CLI. Surface read from qodercli 1.1.97; older CLIs are refused.
+        "executable": "qodercli",
+        "npm_entry": None,  # use the native launcher, or --cli with an absolute path
+        "supports_resume": True,   # --resume <session-id>
+        "session_is_uuid": False,  # the id format is not documented
+        "prompt_via_file": False,  # -p reads the prompt from stdin
+        "root_note": False,
+        "path_audit": False,
+        "min_version": (1, 1, 97),
+        "schema_in_prompt": True,  # no structured-output flag
+        "command": _qoder_command,
+        "parse": _parse_qoder_result,
+        "info": _qoder_info,
+    },
+    "antigravity": {
+        # Google Antigravity CLI (agy), per the official headless documentation.
+        "executable": "agy",
+        "npm_entry": None,
+        "supports_resume": True,   # --conversation <id>
+        "session_is_uuid": False,
+        "prompt_via_file": False,
+        "root_note": False,
+        "path_audit": False,
+        "min_version": (1, 5, 7),  # first release where --mode pins headless behaviour
+        "find_version": True,      # the version output format is not documented
+        "stdin": _antigravity_stdin,
+        "command": _antigravity_command,
+        "parse": _parse_antigravity_result,
+        "info": _antigravity_info,
     },
 }
 
@@ -1202,6 +1445,9 @@ def run(args) -> int:
             "files or run commands; report what the pasted text does not show as limitations. ")
         root_note = ("Reply with one JSON object matching this schema and no other text:\n"
                      + json.dumps(REVIEW_SCHEMA, separators=(",", ":")) + "\n")
+    elif profile.get("schema_in_prompt") and args.mode != "build":
+        root_note = ("Reply with one JSON object matching this schema and no other text:\n"
+                     + json.dumps(REVIEW_SCHEMA, separators=(",", ":")) + "\n")
     prompt = instructions + root_note + f"\nPLAN PATH: {plan}\nPLAN SHA256: {record['plan_sha256']}\n"
     prompt += "<plan>\n" + plan_body.decode("utf-8-sig") + "\n</plan>\n"
     if previous:
@@ -1239,7 +1485,11 @@ def run(args) -> int:
             raise RunError("CLI version probe failed. Check the resolved executable before retrying.")
         record["cli_version"] = version.stdout.decode("utf-8", errors="replace").strip()
         record["executable"] = prefix
-        if profile.get("min_version") and _version_tuple(record["cli_version"]) < profile["min_version"]:
+        version_text = record["cli_version"]
+        if profile.get("find_version"):
+            found = re.search(r"\d+\.\d+\.\d+", version_text)
+            version_text = found.group(0) if found else ""
+        if profile.get("min_version") and _version_tuple(version_text) < profile["min_version"]:
             raise RunError(f"{provider} CLI {record['cli_version']} is older than the documented "
                            f"surface {'.'.join(str(p) for p in profile['min_version'])}. Upgrade the "
                            "CLI; the runner will not guess flag compatibility across breaking changes.")
@@ -1253,8 +1503,10 @@ def run(args) -> int:
         cwd = Path(tempfile.mkdtemp(prefix="trident-empty-")) if profile.get("paste_only") else repo
         try:
             # Prompt-file providers read the prompt from disk, so stdin is closed empty.
-            code = execute(argv, "" if profile["prompt_via_file"] else prompt, cwd, run_dir,
-                           args.timeout, run_env or None)
+            stdin_text = "" if profile["prompt_via_file"] else prompt
+            if profile.get("stdin"):
+                stdin_text = profile["stdin"](stdin_text)
+            code = execute(argv, stdin_text, cwd, run_dir, args.timeout, run_env or None)
             if cwd != repo and any(cwd.iterdir()):
                 raise RunError(f"{provider} wrote into its empty working directory; refusing the run.")
         finally:
@@ -1275,7 +1527,8 @@ def run(args) -> int:
                 raise RunError("Builder changed HEAD despite the no-commit contract. Inspect before proceeding.")
             record["snapshot"] = snapshot(repo, args.base)
         record["status"] = "completed"
-    except (RunError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+    except (RunError, OSError, ValueError, KeyError, TypeError, AttributeError,
+            subprocess.SubprocessError) as exc:
         record.update(getattr(exc, "partial", {}), status="failed", error=str(exc))
     record["elapsed_seconds"] = round(time.time() - record["started_at"], 2)
     save(run_dir / "result.json", record)

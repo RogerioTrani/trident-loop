@@ -2,6 +2,18 @@
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.12.0] - 2026-11-29
+
+### Added
+- Qoder CLI (`qoder`, `qodercli` 1.1.97 or newer) as a provider: review/inspect restricted to `Read,Grep,Glob` with an allowlist audit of the stream, builds with `accept_edits`, `--resume` and `--reasoning-effort` pass-through.
+- Antigravity CLI (`antigravity`, `agy` 1.5.7 or newer) as a provider: prompt as a stream-json line on stdin, `--mode default --sandbox` with an allowlist audit for review/inspect, `accept-edits` for builds, `--conversation` resume and `--effort` pass-through.
+- `install.py --host qoder|antigravity` (default directories unconfirmed).
+- Fake-CLI tests for both profiles.
+
+### Changed
+- The default pipeline order ends with `qoder, antigravity`; default roles are unchanged.
+- Neither new profile has been live-tested.
+
 ## [0.11.0] - 2026-11-16
 
 ### Added

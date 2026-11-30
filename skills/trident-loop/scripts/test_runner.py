@@ -1332,6 +1332,329 @@ class ClaudeCodexCompatibilityTests(unittest.TestCase):
         self.assertIn('sandbox_mode="read-only"', argv)
 
 
+FAKE_QODER = r'''
+import json, os, sys
+args = sys.argv[1:]
+if "--version" in args:
+    print(os.environ.get("FAKE_VERSION", "1.1.97"))
+    sys.exit(0)
+open(os.environ["FAKE_ARGV_OUT"], "w", encoding="utf-8").write(json.dumps(args))
+open(os.environ["FAKE_STDIN_OUT"], "wb").write(sys.stdin.buffer.read())
+mode = os.environ["FAKE_MODE"]
+sid = args[args.index("--resume") + 1] if "--resume" in args else "qoder-session-1"
+if mode == "wrong_session":
+    sid = "qoder-session-2"
+review = json.dumps({"verdict": "APPROVED", "summary": "ok", "findings": [],
+                     "coverage": ["PLAN.md"], "limitations": []})
+def emit(e):
+    print(json.dumps(e))
+if mode == "not_json":
+    print("Not logged in")
+    sys.exit(0)
+emit({"type": "system", "subtype": "init", "session_id": sid, "tools": ["Read"]})
+tool = {"denied_tool": "Bash", "ok_build": "Bash"}.get(mode, "Read")
+emit({"type": "assistant", "session_id": sid,
+      "message": {"content": [{"type": "tool_use", "name": tool, "input": {}}]}})
+if mode == "odd_shape":
+    emit({"type": "assistant", "message": "hi"})
+if mode == "top_level_tool":
+    emit({"type": "tool_use", "name": "Bash"})
+result = {"type": "result", "subtype": "success", "is_error": mode == "logged_out",
+          "result": "Report: done" if mode == "ok_build" else review,
+          "session_id": "other" if mode == "split_session" else sid,
+          "usage": {"input_tokens": 1},
+          "permission_denials": [{"tool_name": "Bash"}] if mode == "permission_denied" else []}
+if mode != "no_result":
+    emit(result)
+if mode == "two_results":
+    emit(result)
+'''
+
+FAKE_AGY = r'''
+import json, os, sys
+args = sys.argv[1:]
+if "--version" in args:
+    print(os.environ.get("FAKE_VERSION", "agy 1.5.18"))
+    sys.exit(0)
+open(os.environ["FAKE_ARGV_OUT"], "w", encoding="utf-8").write(json.dumps(args))
+open(os.environ["FAKE_STDIN_OUT"], "wb").write(sys.stdin.buffer.read())
+mode = os.environ["FAKE_MODE"]
+cid = args[args.index("--conversation") + 1] if "--conversation" in args else "conv-1"
+if mode == "wrong_session":
+    cid = "conv-2"
+review = {"verdict": "APPROVED", "summary": "ok", "findings": [],
+          "coverage": ["PLAN.md"], "limitations": []}
+def emit(e):
+    print(json.dumps(e))
+if mode == "not_json":
+    print("sign in first")
+    sys.exit(0)
+emit({"event": "init", "conversation_id": cid, "init": {
+    "permission_mode": {"always_proceed": "always-proceed",
+                        "sandbox_proceed": "proceed-in-sandbox"}.get(mode, "request-review")}})
+if mode == "odd_shape":
+    emit({"event": "step_update", "step_update": "x"})
+if mode == "unknown_step":
+    emit({"event": "step_update", "step_update": {"step_index": 5, "step_type": "mcp_tool",
+          "tool_info": {"name": "view_file"}}})
+if mode in ("name_mismatch", "tool_error"):
+    info = {"name": "run_command"} if mode == "name_mismatch" else {
+        "name": "view_file", "error": {"type": "denied", "message": "no"}}
+    emit({"event": "step_update", "step_update": {"step_index": 6, "step_type": "tool",
+          "tool_name": "view_file", "tool_info": info}})
+if mode == "stderr_notice":
+    print("tool run_command requires permission; it was denied", file=sys.stderr)
+tool = {"denied_tool": "run_command", "unknown_tool": "brand_new_tool",
+        "ok_build": "run_command"}.get(mode, "view_file")
+for state in ("ACTIVE", "DONE"):
+    emit({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 1,
+          "state": state, "step_type": "tool", "tool_name": tool}})
+if mode == "subagent":
+    emit({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 2,
+          "state": "DONE", "step_type": "tool", "subagent_info": {"subagents": [{}]}}})
+body = {"conversation_id": "conv-9" if mode == "split_session" else cid,
+        "status": "ERROR" if mode == "error_status" else "SUCCESS",
+        "response": "Report: done" if mode == "ok_build" else json.dumps(review),
+        "usage": {"total_tokens": 3}}
+if mode == "structured":
+    body["response"] = "not the review"
+    body["structured_output"] = review
+result = {"event": "result", "result": body}
+if mode != "no_result":
+    emit(result)
+if mode == "two_results":
+    emit(result)
+'''
+
+
+class _FakeCliHarness:
+    """Shared setup for the qoder and antigravity fakes."""
+    provider = ""
+    fake_source = ""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="trident-tests-"))
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        (self.repo / "PLAN.md").write_text(PLAN, encoding="utf-8")
+        self.fake = self.tmp / "fake_cli.py"
+        self.fake.write_text(self.fake_source, encoding="utf-8")
+        self.argv_out = self.tmp / "argv.json"
+        self.stdin_out = self.tmp / "stdin.bin"
+        env = mock.patch.dict(os.environ, {"FAKE_ARGV_OUT": str(self.argv_out),
+                                           "FAKE_STDIN_OUT": str(self.stdin_out)})
+        env.start()
+        self.addCleanup(env.stop)
+        patcher = mock.patch.object(runner, "cli_prefix",
+                                    lambda provider, override=None: [sys.executable, str(self.fake)])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_cli(self, *extra, mode="ok_review"):
+        os.environ["FAKE_MODE"] = mode
+        argv = [*extra, "--repo", str(self.repo), "--plan", "PLAN.md",
+                "--artifacts", str(self.tmp / "artifacts")]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = runner.main(argv)
+        text = out.getvalue()
+        if "\n{\n" in text:
+            record = json.loads("{\n" + text.split("\n{\n")[-1])
+        else:
+            record = json.loads(text) if text.strip().startswith("{") else None
+        return code, record, err.getvalue()
+
+    def review(self, *extra, mode="ok_review"):
+        return self.run_cli("review", "--host", "claude", "--provider", self.provider, *extra, mode=mode)
+
+    def build(self):
+        import subprocess
+        for cmd in (["git", "init", "-q"], ["git", "add", "."],
+                    ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init"]):
+            subprocess.run(cmd, cwd=self.repo, check=True, capture_output=True)
+        return self.run_cli("build", "--host", "claude", "--builder", self.provider,
+                            "--unreviewed-spec", "--proof", "echo ok", mode="ok_build")
+
+    def fake_argv(self):
+        return json.loads(self.argv_out.read_text(encoding="utf-8"))
+
+    def assert_refused(self, mode, message, *extra):
+        code, record, err = self.review(*extra, mode=mode)
+        self.assertEqual(code, 1, err)
+        self.assertIn(message, record["error"])
+        self.assertNotIn("response", record)
+        return record
+
+    def prior_result(self):
+        code, first, err = self.review()
+        self.assertEqual(code, 0, err)
+        prior = self.tmp / "prior.json"
+        prior.write_text(json.dumps(first), encoding="utf-8")
+        return str(prior), first
+
+
+class QoderTests(_FakeCliHarness, unittest.TestCase):
+    provider = "qoder"
+    fake_source = FAKE_QODER
+
+    def test_review_records_verdict_boundary_and_argv(self):
+        code, record, err = self.review()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(record["response"]["verdict"], "APPROVED")
+        self.assertEqual(record["session_id"], "qoder-session-1")
+        self.assertEqual(record["tool_calls"], {"Read": 1})
+        self.assertEqual(record["qoder"]["permission_mode"], "dont_ask")
+        self.assertEqual(self.fake_argv(), [
+            "-p", "--output-format", "stream-json", "--permission-mode", "dont_ask",
+            "--tools", "Read,Grep,Glob", "--allowed-tools", "Read,Grep,Glob",
+            "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "user"])
+        self.assertIn('"required":["verdict"', self.stdin_out.read_text(encoding="utf-8"))
+
+    def test_model_and_effort_are_passed_through(self):
+        code, record, err = self.review("--model", "performance", "--effort", "high")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake_argv()[-4:], ["--model", "performance", "--reasoning-effort", "high"])
+
+    def test_tool_outside_allowlist_is_refused_with_audit(self):
+        record = self.assert_refused("denied_tool", "outside the allowlist")
+        self.assertEqual(record["tool_denials"], ["Bash"])
+
+    def test_permission_denial_refuses_the_review(self):
+        self.assert_refused("permission_denied", "denied a permission")
+
+    def test_tool_use_outside_assistant_message_is_audited(self):
+        record = self.assert_refused("top_level_tool", "outside the allowlist")
+        self.assertEqual(record["tool_denials"], ["Bash"])
+
+    def test_unexpected_shape_is_recorded_as_failed(self):
+        code, record, err = self.review(mode="odd_shape")
+        self.assertEqual(code, 1, err)
+        self.assertEqual(record["status"], "failed")
+
+    def test_logged_out_result_fails(self):
+        self.assert_refused("logged_out", "did not finish successfully")
+
+    def test_missing_or_repeated_result_fails(self):
+        self.assert_refused("no_result", "Missing or ambiguous")
+        self.assert_refused("two_results", "Missing or ambiguous")
+
+    def test_mismatched_session_ids_fail(self):
+        self.assert_refused("split_session", "session id")
+
+    def test_non_json_line_fails(self):
+        self.assert_refused("not_json", "non-JSON line")
+
+    def test_resume_checks_the_session(self):
+        prior, first = self.prior_result()
+        code, second, err = self.review("--resume", prior)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake_argv()[-2:], ["--resume", first["session_id"]])
+        self.assert_refused("wrong_session", "different session", "--resume", prior)
+
+    def test_build_accepts_writes(self):
+        code, record, err = self.build()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake_argv(), ["-p", "--output-format", "stream-json",
+                                            "--permission-mode", "accept_edits"])
+        self.assertEqual(record["response"], "Report: done")
+
+
+class AntigravityTests(_FakeCliHarness, unittest.TestCase):
+    provider = "antigravity"
+    fake_source = FAKE_AGY
+
+    def test_review_records_verdict_boundary_argv_and_stdin(self):
+        code, record, err = self.review()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(record["response"]["verdict"], "APPROVED")
+        self.assertEqual(record["session_id"], "conv-1")
+        self.assertEqual(record["tool_calls"], {"view_file": 1})
+        argv = self.fake_argv()
+        self.assertEqual(argv[:8], ["--input-format", "stream-json", "--output-format", "stream-json",
+                                    "--mode", "default", "--sandbox", "--json-schema"])
+        self.assertEqual(Path(argv[8]), Path(record["artifacts"]) / "schema.json")
+        self.assertEqual(len(argv), 9)
+        raw = self.stdin_out.read_bytes()
+        self.assertEqual(raw.count(b"\n"), 1)
+        self.assertTrue(raw.endswith(b"\n"))
+        envelope = json.loads(raw)
+        self.assertEqual(envelope["event"], "user")
+        prompt = (Path(record["artifacts"]) / "prompt.txt").read_bytes().decode("utf-8")
+        # Text-mode writes on Windows turn the plan's CRLF into CR CR LF in prompt.txt.
+        self.assertEqual(envelope["message"]["content"].replace("\r", ""), prompt.replace("\r", ""))
+
+    def test_structured_output_is_preferred(self):
+        code, record, err = self.review(mode="structured")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(record["response"]["verdict"], "APPROVED")
+
+    def test_model_and_effort_are_passed_through(self):
+        code, record, err = self.review("--model", "gemini-x", "--effort", "high")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake_argv()[-4:], ["--model", "gemini-x", "--effort", "high"])
+
+    def test_tools_outside_allowlist_are_refused(self):
+        for mode, name in (("denied_tool", "run_command"), ("unknown_tool", "brand_new_tool"),
+                           ("subagent", "subagent")):
+            record = self.assert_refused(mode, "outside the allowlist")
+            self.assertEqual(record["tool_denials"], [name])
+
+    def test_always_proceed_is_refused(self):
+        self.assert_refused("always_proceed", "always-proceed")
+
+    def test_any_other_permission_mode_is_refused(self):
+        self.assert_refused("sandbox_proceed", "proceed-in-sandbox")
+
+    def test_unseen_tool_activity_is_refused(self):
+        for mode, message in (("unknown_step", "unknown step type"),
+                              ("name_mismatch", "two different tool names"),
+                              ("tool_error", "failed tool step"),
+                              ("stderr_notice", "permission notice")):
+            with self.subTest(mode):
+                self.assert_refused(mode, message)
+
+    def test_unexpected_shape_is_recorded_as_failed(self):
+        code, record, err = self.review(mode="odd_shape")
+        self.assertEqual(code, 1, err)
+        self.assertEqual(record["status"], "failed")
+
+    def test_unsuccessful_status_fails(self):
+        self.assert_refused("error_status", "did not finish successfully")
+
+    def test_missing_or_repeated_result_fails(self):
+        self.assert_refused("no_result", "Missing or ambiguous")
+        self.assert_refused("two_results", "Missing or ambiguous")
+
+    def test_mismatched_conversation_ids_fail(self):
+        self.assert_refused("split_session", "conversation id")
+
+    def test_non_json_line_fails(self):
+        self.assert_refused("not_json", "non-JSON line")
+
+    def test_resume_checks_the_conversation(self):
+        prior, first = self.prior_result()
+        code, second, err = self.review("--resume", prior)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake_argv()[-2:], ["--conversation", first["session_id"]])
+        self.assert_refused("wrong_session", "different conversation", "--resume", prior)
+
+    def test_minimum_version(self):
+        os.environ["FAKE_VERSION"] = "agy 1.5.6"
+        self.addCleanup(os.environ.pop, "FAKE_VERSION", None)
+        self.assert_refused("ok_review", "older than the documented")
+        self.assertFalse(self.argv_out.exists())
+        os.environ["FAKE_VERSION"] = "agy 1.5.7"
+        code, record, err = self.review()
+        self.assertEqual(code, 0, err)
+
+    def test_build_accepts_commands(self):
+        code, record, err = self.build()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake_argv(), ["--input-format", "stream-json", "--output-format",
+                                            "stream-json", "--mode", "accept-edits", "--sandbox"])
+        self.assertEqual(record["response"], "Report: done")
+
+
 class RoleTests(unittest.TestCase):
     def test_default_reviewers_keep_previous_behaviour(self):
         self.assertEqual(runner.resolve_roles("claude")["reviewer"], "codex")
@@ -1367,17 +1690,22 @@ class RoleTests(unittest.TestCase):
     def test_qwen_roles(self):
         roles = runner.resolve_roles("qwen")
         self.assertEqual(roles["reviewer"], "claude")
-        self.assertEqual(roles["pipeline_order"][-2], "qwen")
+        self.assertEqual(roles["pipeline_order"][-4], "qwen")
 
     def test_deepseek_roles(self):
         roles = runner.resolve_roles("deepseek")
         self.assertEqual(roles["reviewer"], "claude")
-        self.assertEqual(roles["pipeline_order"][-3], "deepseek")
+        self.assertEqual(roles["pipeline_order"][-5], "deepseek")
 
     def test_opencode_roles(self):
         roles = runner.resolve_roles("opencode")
         self.assertEqual(roles["reviewer"], "claude")
-        self.assertEqual(roles["pipeline_order"][-1], "opencode")
+        self.assertEqual(roles["pipeline_order"][-3], "opencode")
+
+    def test_qoder_and_antigravity_close_the_order(self):
+        for name in ("qoder", "antigravity"):
+            self.assertEqual(runner.resolve_roles(name)["reviewer"], "claude")
+        self.assertEqual(runner.DEFAULT_PROVIDER_ORDER[-2:], ("qoder", "antigravity"))
 
     def test_pipeline_order_needs_another_provider(self):
         with self.assertRaises(runner.RunError):
