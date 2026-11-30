@@ -59,7 +59,14 @@ QODER_REVIEW_TOOLS = ("Read", "Grep", "Glob")
 QODER_DENIED_TOOLS = ("mcp_call", "mcp_get", "mcp_list")
 ANTIGRAVITY_REVIEW_TOOLS = ("view_file", "read_file", "list_dir", "grep_search",
                             "find_by_name", "finish")
-ANTIGRAVITY_STEP_TYPES = ("user_input", "agent_response", "checkpoint", "tool")
+# agy 1.5.20 lists files through run_command unless told otherwise (live run).
+ANTIGRAVITY_REVIEW_NOTE = ("List, search and read files only with list_dir, find_by_name, "
+                           "grep_search and view_file. Never use run_command or any other "
+                           "tool: one such call discards this whole review. Open the relevant "
+                           "files with these tools before answering; a review with no recorded "
+                           "read is discarded.\n")
+ANTIGRAVITY_STEP_TYPES = ("user_input", "system_message", "agent_response", "checkpoint", "tool",
+                          "finish")
 REVIEW_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {
@@ -1123,7 +1130,7 @@ def _antigravity_command(mode: str, run_dir: Path, model=None, effort=None, sess
     # antigravity.google/docs/cli/headless: the prompt arrives on stdin as one
     # stream-json line, which requires stream-json output too.
     args = ["--input-format", "stream-json", "--output-format", "stream-json",
-            "--mode", "accept-edits" if mode == "build" else "default", "--sandbox"]
+            "--mode", "accept-edits" if mode == "build" else "plan", "--sandbox"]
     if mode != "build":
         args += ["--json-schema", str(run_dir / "schema.json")]
     if session:
@@ -1142,7 +1149,7 @@ def _antigravity_stdin(prompt: str) -> str:
 def _antigravity_info(mode: str) -> dict:
     if mode == "build":
         return {"mode": "accept-edits", "sandbox": True}
-    return {"mode": "default", "sandbox": True, "allowed_tools": list(ANTIGRAVITY_REVIEW_TOOLS)}
+    return {"mode": "plan", "sandbox": True, "allowed_tools": list(ANTIGRAVITY_REVIEW_TOOLS)}
 
 
 def _parse_antigravity_result(mode: str, run_dir: Path, expected_session=None, repo: str = "",
@@ -1166,6 +1173,7 @@ def _parse_antigravity_result(mode: str, run_dir: Path, expected_session=None, r
         raise RunError("antigravity continued a different conversation; refusing its result.")
     steps: dict = {}  # step_index -> tool name; ACTIVE and DONE describe the same call
     problems: list[str] = []  # anything that could hide tool activity from a review
+    read_something = False
     for position, event in enumerate(events):
         if event.get("event") != "step_update":
             continue
@@ -1180,8 +1188,14 @@ def _parse_antigravity_result(mode: str, run_dir: Path, expected_session=None, r
             names = {str(n) for n in (step.get("tool_name"), info.get("name")) if n}
             if len(names) > 1:
                 problems.append("a step with two different tool names")
-            if info.get("error"):
+            error = info.get("error")
+            # Probing for a file that is not there is the one harmless failure.
+            if error and not (names and names <= set(ANTIGRAVITY_REVIEW_TOOLS)
+                              and isinstance(error, dict)
+                              and error.get("message") == "file does not exist"):
                 problems.append("a failed tool step")
+            if names - {"finish"} and not error and step.get("state") == "DONE":
+                read_something = True
             if not (names or info or kind == "tool"):
                 continue
             name = str(step.get("tool_name") or info.get("name") or "unnamed")
@@ -1209,6 +1223,11 @@ def _parse_antigravity_result(mode: str, run_dir: Path, expected_session=None, r
         if problems:
             raise AuditedParseError("antigravity review refused: " + "; ".join(sorted(set(problems)))
                                     + ".", partial)
+    # A live review declared coverage of a file it never opened. A resumed
+    # conversation may rely on what it already read.
+    if mode != "build" and not expected_session and not read_something:
+        raise AuditedParseError("antigravity read no repository file, so its coverage cannot be "
+                                "true. Refusing the run.", partial)
     if result.get("status") != "SUCCESS":
         raise AuditedParseError("antigravity did not finish successfully; inspect the captured "
                                 "diagnostics.", partial)
@@ -1349,7 +1368,8 @@ PROFILES: dict[str, dict] = {
         "supports_resume": True,   # --conversation <id>
         "session_is_uuid": False,
         "prompt_via_file": False,
-        "root_note": False,
+        "root_note": True,
+        "review_note": ANTIGRAVITY_REVIEW_NOTE,
         "path_audit": False,
         "min_version": (1, 5, 7),  # first release where --mode pins headless behaviour
         "find_version": True,      # the version output format is not documented
@@ -1483,6 +1503,8 @@ def run(args) -> int:
         root_note += ("Reply with one JSON object and no other text. It must match the schema below; "
                       "fill in its fields with your review and never repeat the schema itself:\n"
                       + json.dumps(REVIEW_SCHEMA, separators=(",", ":")) + "\n")
+    if args.mode != "build":
+        root_note += profile.get("review_note", "")
     prompt = instructions + root_note + f"\nPLAN PATH: {plan}\nPLAN SHA256: {record['plan_sha256']}\n"
     prompt += "<plan>\n" + plan_body.decode("utf-8-sig") + "\n</plan>\n"
     if previous:

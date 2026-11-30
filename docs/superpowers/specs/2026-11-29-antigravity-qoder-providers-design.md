@@ -29,8 +29,6 @@ colado, auditoria por caminho de arquivo.
 
 Nenhum dos dois usa flag que ignore permissões.
 
-**Mudança na implementação (29/11/2026):** a revisão do Antigravity usa `--mode default`, porque `plan` só está documentado para sessões remotas.
-
 ## Verificação
 Suíte de testes passando. Sem chamada real, a documentação diz "não testado ao vivo".
 Na data do design: Qoder 1.1.97 instalado e sem login; `agy` não instalado.
