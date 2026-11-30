@@ -12,7 +12,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and 
 
 ### Changed
 - The default pipeline order ends with `qoder, antigravity`; default roles are unchanged.
-- Neither new profile has been live-tested.
+- Qoder was live-tested for plan review and resume (1.1.97, Windows); Antigravity has not been live-tested.
 
 ## [0.11.0] - 2026-11-16
 

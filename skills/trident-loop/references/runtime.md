@@ -120,13 +120,13 @@ Live verification status: one plan review on a throwaway fixture (a two-file pla
 
 Qoder CLI (`qodercli`). The runner requires 1.1.97 or newer, the version whose `--help` and event shapes were read.
 
-1. **Launch.** `qodercli -p --output-format stream-json` with the prompt on stdin. Review/inspect add `--permission-mode dont_ask --tools Read,Grep,Glob --allowed-tools Read,Grep,Glob --strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources user`, so the target repository's project settings are not loaded. User-level settings, including user hooks, still apply. Builds use `--permission-mode accept_edits`; no bypass flag is ever passed.
-2. **Audit.** The stream needs exactly one `system/init` and one `result` event with the same `session_id`. Every `tool_use` block is counted, and in review/inspect any name outside `Read, Grep, Glob`, or a non-empty `permission_denials`, refuses the run. The result must be `subtype: success` without `is_error` (a logged-out CLI reports `success` with `is_error`).
-3. **Review output.** There is no schema flag, so the schema is pasted into the prompt and the reply is accepted bare or as one fenced block.
+1. **Launch.** `qodercli -p --output-format stream-json` with the prompt on stdin. Review/inspect add `--permission-mode dont_ask --tools Read,Grep,Glob --allowed-tools Read,Grep,Glob --disallowed-tools mcp_call,mcp_get,mcp_list --strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources user`, so the target repository's project settings are not loaded. User-level settings, including user hooks, still apply. Builds use `--permission-mode accept_edits`; no bypass flag is ever passed.
+2. **Audit.** The stream needs exactly one `system/init` and one `result` event with the same `session_id`. Every `tool_use` block is counted, and in review/inspect any name outside `Read, Grep, Glob`, or a non-empty `permission_denials`, refuses the run. The result must be `subtype: success` without `is_error` (a logged-out CLI reports `success` with `is_error`). Plain-text notices printed after the result are ignored; any other non-JSON line fails the run.
+3. **Review output.** There is no schema flag, so the schema is pasted into the prompt, with the repository root. The reply is accepted bare, as one fenced block, or as prose followed by one JSON object that ends it.
 4. **Resume, model, effort.** `--resume <session-id>`, `--model`, and `--reasoning-effort` for the runner's `--effort`.
 5. **Limits.** No per-call path audit. On Windows pass `--cli` if `qodercli` on PATH is a shim. The China edition (`qoderclicn`) is only usable through `--cli` and was not examined.
 
-Live verification status: not live-tested. The init and result fields were read from the 1.1.97 binary; the shape of the tool-call block is assumed to match Claude Code's and was not observed. The automated suite uses a fake CLI.
+Live verification status: on 2026-11-29, with qodercli 1.1.97 on Windows and `--model Efficient`, one plan review of a throwaway two-file repository and one resume of it completed. Four earlier runs on the same fixture were refused: notices after the result; `mcp_*` tools still registered despite `--tools` (one was called); a `Read` of `~/.gitconfig`, which Qoder denied; and, twice, a reply that was not the review alone. The launch flags, notice handling, prompt and parser were changed in response. Expect some refusals with small models. Inspection and build have not run live. The automated suite uses a fake CLI.
 
 ## Antigravity
 
