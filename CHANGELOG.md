@@ -2,7 +2,7 @@
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
-## [0.12.0] - 2026-11-29
+## [0.12.0] - 2026-11-30
 
 ### Added
 - Qoder CLI (`qoder`, `qodercli` 1.1.97 or newer) as a provider: review/inspect restricted to `Read,Grep,Glob` with an allowlist audit of the stream, builds with `accept_edits`, `--resume` and `--reasoning-effort` pass-through.
