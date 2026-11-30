@@ -1348,6 +1348,9 @@ review = json.dumps({"verdict": "APPROVED", "summary": "ok", "findings": [],
                      "coverage": ["PLAN.md"], "limitations": []})
 def emit(e):
     print(json.dumps(e))
+reply = {"prose_first": "I read the files.\n\n" + review,
+         "prose_after": "Here it is.\n" + review + "\nDone.",
+         "two_verdicts": review + "\nCorrection:\n" + review}.get(mode, review)
 if mode == "not_json":
     print("Not logged in")
     sys.exit(0)
@@ -1360,7 +1363,7 @@ if mode == "odd_shape":
 if mode == "top_level_tool":
     emit({"type": "tool_use", "name": "Bash"})
 result = {"type": "result", "subtype": "success", "is_error": mode == "logged_out",
-          "result": "Report: done" if mode == "ok_build" else review,
+          "result": "Report: done" if mode == "ok_build" else reply,
           "session_id": "other" if mode == "split_session" else sid,
           "usage": {"input_tokens": 1},
           "permission_denials": [{"tool_name": "Bash"}] if mode == "permission_denied" else []}
@@ -1368,6 +1371,10 @@ if mode != "no_result":
     emit(result)
 if mode == "two_results":
     emit(result)
+if mode in ("trailing_notice", "trailing_event"):
+    print("Skill command '/review' was renamed to '/review1' because it conflicts.")
+if mode == "trailing_event":
+    emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}})
 '''
 
 FAKE_AGY = r'''
@@ -1507,8 +1514,11 @@ class QoderTests(_FakeCliHarness, unittest.TestCase):
         self.assertEqual(self.fake_argv(), [
             "-p", "--output-format", "stream-json", "--permission-mode", "dont_ask",
             "--tools", "Read,Grep,Glob", "--allowed-tools", "Read,Grep,Glob",
+            "--disallowed-tools", "mcp_call,mcp_get,mcp_list",
             "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "user"])
-        self.assertIn('"required":["verdict"', self.stdin_out.read_text(encoding="utf-8"))
+        prompt = self.stdin_out.read_text(encoding="utf-8")
+        self.assertIn('"required":["verdict"', prompt)
+        self.assertIn("REPO ROOT (absolute): ", prompt)
 
     def test_model_and_effort_are_passed_through(self):
         code, record, err = self.review("--model", "performance", "--effort", "high")
@@ -1519,8 +1529,27 @@ class QoderTests(_FakeCliHarness, unittest.TestCase):
         record = self.assert_refused("denied_tool", "outside the allowlist")
         self.assertEqual(record["tool_denials"], ["Bash"])
 
+    def test_plain_text_notice_after_the_result_is_ignored(self):
+        code, record, err = self.review(mode="trailing_notice")
+        self.assertEqual(code, 0, record and record.get("error"))
+        self.assertEqual(record["response"]["verdict"], "APPROVED")
+
+    def test_events_after_a_notice_are_still_audited(self):
+        record = self.assert_refused("trailing_event", "outside the allowlist")
+        self.assertEqual(record["tool_denials"], ["Bash"])
+
+    def test_prose_before_the_closing_json_is_accepted(self):
+        code, record, err = self.review(mode="prose_first")
+        self.assertEqual(code, 0, record and record.get("error"))
+        self.assertEqual(record["response"]["verdict"], "APPROVED")
+
+    def test_text_after_the_json_or_a_second_verdict_is_refused(self):
+        for mode in ("prose_after", "two_verdicts"):
+            with self.subTest(mode):
+                self.assert_refused(mode, "review is not valid")
+
     def test_permission_denial_refuses_the_review(self):
-        self.assert_refused("permission_denied", "denied a permission")
+        self.assert_refused("permission_denied", "denied a permission during the review (Bash")
 
     def test_tool_use_outside_assistant_message_is_audited(self):
         record = self.assert_refused("top_level_tool", "outside the allowlist")

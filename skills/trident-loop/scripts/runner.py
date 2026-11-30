@@ -55,6 +55,8 @@ OPENCODE_PASTE_MODEL = "opencode/beam-free"
 # renamed or new tool refuses the run. agy tool names differ between versions;
 # both the older and the newer read names are listed.
 QODER_REVIEW_TOOLS = ("Read", "Grep", "Glob")
+# qodercli 1.1.97 keeps these registered even with --tools (seen in a live run).
+QODER_DENIED_TOOLS = ("mcp_call", "mcp_get", "mcp_list")
 ANTIGRAVITY_REVIEW_TOOLS = ("view_file", "read_file", "list_dir", "grep_search",
                             "find_by_name", "finish")
 ANTIGRAVITY_STEP_TYPES = ("user_input", "agent_response", "checkpoint", "tool")
@@ -998,15 +1000,41 @@ class AuditedParseError(RunError):
         self.partial = partial
 
 
-def _json_lines(run_dir: Path, label: str) -> list[dict]:
+def _json_lines(run_dir: Path, label: str, notices_after_result: bool = False) -> list[dict]:
     stdout = (run_dir / "stdout.txt").read_text(encoding="utf-8", errors="replace")
-    try:
-        events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
-    except json.JSONDecodeError as exc:
-        raise RunError(f"{label} stream-json contains a non-JSON line.") from exc
+    events = []
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            events.append(json.loads(line))
+        except json.JSONDecodeError as exc:
+            # qodercli prints plain-text notices once the result is out. Anything
+            # that looks like an event, or comes earlier, still fails the run.
+            if (notices_after_result and not line.lstrip().startswith("{")
+                    and any(isinstance(e, dict) and e.get("type") == "result" for e in events)):
+                continue
+            raise RunError(f"{label} stream-json contains a non-JSON line.") from exc
     if any(not isinstance(e, dict) for e in events):
         raise RunError(f"{label} stream-json contains a non-object event.")
     return events
+
+
+def _closing_json(text: str) -> dict:
+    """parse_kimi_json, also accepting prose followed by one JSON object that ends the reply."""
+    lines = text.strip().splitlines()
+    for index in range(1, len(lines)):
+        if not lines[index].startswith("{"):
+            continue
+        if any('"verdict"' in line for line in lines[:index]):
+            break  # an earlier verdict makes the reply ambiguous
+        try:
+            value = json.loads("\n".join(lines[index:]))
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return parse_kimi_json(text)
 
 
 def _qoder_command(mode: str, run_dir: Path, model=None, effort=None, session=None) -> list[str]:
@@ -1017,7 +1045,8 @@ def _qoder_command(mode: str, run_dir: Path, model=None, effort=None, session=No
             "accept_edits" if mode == "build" else "dont_ask"]
     if mode != "build":
         tools = ",".join(QODER_REVIEW_TOOLS)
-        args += ["--tools", tools, "--allowed-tools", tools, "--strict-mcp-config",
+        args += ["--tools", tools, "--allowed-tools", tools,
+                 "--disallowed-tools", ",".join(QODER_DENIED_TOOLS), "--strict-mcp-config",
                  "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "user"]
     if session:
         args += ["--resume", session]
@@ -1038,7 +1067,7 @@ def _qoder_info(mode: str) -> dict:
 def _parse_qoder_result(mode: str, run_dir: Path, expected_session=None, repo: str = "",
                         roots: list[str] | None = None, session_store: str | None = None) -> dict:
     """Parse qodercli stream-json (Claude-style events) and audit every tool_use block."""
-    events = _json_lines(run_dir, "qoder")
+    events = _json_lines(run_dir, "qoder", notices_after_result=True)
     inits = [e for e in events if e.get("type") == "system" and e.get("subtype") == "init"]
     results = [e for e in events if e.get("type") == "result"]
     if len(inits) != 1 or len(results) != 1:
@@ -1070,14 +1099,19 @@ def _parse_qoder_result(mode: str, run_dir: Path, expected_session=None, repo: s
         raise AuditedParseError("qoder did not finish successfully; inspect the captured diagnostics.",
                                 partial)
     if mode != "build" and result.get("permission_denials"):
-        raise AuditedParseError("qoder denied a permission during the review, so a call went past "
-                                "the read-only tools. Refusing the run.", partial)
+        calls = []
+        for denial in result["permission_denials"]:
+            denial = denial if isinstance(denial, dict) else {}
+            target = (denial.get("tool_input") or {}).get("file_path", "")
+            calls.append(f"{denial.get('tool_name', 'unknown')} {target}".strip())
+        raise AuditedParseError("qoder denied a permission during the review ("
+                                + "; ".join(calls[:5]) + "). Refusing the run.", partial)
     text = result.get("result")
     if not isinstance(text, str) or not text.strip():
         raise AuditedParseError("qoder returned no result text.", partial)
     if mode != "build":
         try:
-            value = validate_review(parse_kimi_json(text))
+            value = validate_review(_closing_json(text))
         except RunError as exc:
             raise AuditedParseError(f"The qoder review is not valid: {exc}", partial) from exc
     else:
@@ -1300,7 +1334,7 @@ PROFILES: dict[str, dict] = {
         "supports_resume": True,   # --resume <session-id>
         "session_is_uuid": False,  # the id format is not documented
         "prompt_via_file": False,  # -p reads the prompt from stdin
-        "root_note": False,
+        "root_note": True,         # a live review tried to read ~/.gitconfig
         "path_audit": False,
         "min_version": (1, 1, 97),
         "schema_in_prompt": True,  # no structured-output flag
@@ -1446,8 +1480,9 @@ def run(args) -> int:
         root_note = ("Reply with one JSON object matching this schema and no other text:\n"
                      + json.dumps(REVIEW_SCHEMA, separators=(",", ":")) + "\n")
     elif profile.get("schema_in_prompt") and args.mode != "build":
-        root_note = ("Reply with one JSON object matching this schema and no other text:\n"
-                     + json.dumps(REVIEW_SCHEMA, separators=(",", ":")) + "\n")
+        root_note += ("Reply with one JSON object and no other text. It must match the schema below; "
+                      "fill in its fields with your review and never repeat the schema itself:\n"
+                      + json.dumps(REVIEW_SCHEMA, separators=(",", ":")) + "\n")
     prompt = instructions + root_note + f"\nPLAN PATH: {plan}\nPLAN SHA256: {record['plan_sha256']}\n"
     prompt += "<plan>\n" + plan_body.decode("utf-8-sig") + "\n</plan>\n"
     if previous:

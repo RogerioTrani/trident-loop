@@ -18,7 +18,7 @@ trident-loop has no sandbox of its own. It starts other coding-agent CLIs as sub
 
 The OpenCode `plan` agent's permission asks did not reliably stop tool calls in live runs, and neither did a `deny` permission passed through `OPENCODE_CONFIG_CONTENT`. For OpenCode, the runner's audit is the boundary that counts. `opencode-paste` runs under OpenCode's default agent, which still has tools. The repository is not its working directory and nothing is attached, but a model could still reach a file by absolute path, and plain-text output gives the runner nothing to audit. The paste-only review sees only what is pasted: the plan, plus the diff for an inspection.
 
-Neither Qoder nor Antigravity has been live-tested, and user-level settings of both still apply during a review. For Antigravity the audit detects after the fact: a user rule that pre-approves writes, commands or network access lets that call happen before the run is refused.
+Antigravity has not been live-tested, Qoder only for plan review, and user-level settings of both still apply during a review. For Antigravity the audit detects after the fact: a user rule that pre-approves writes, commands or network access lets that call happen before the run is refused.
 
 In build mode the builder writes to your working tree without asking before each action. Codex runs with `approval_policy="never"`, Qwen with `--approval-mode yolo` and OpenCode with `--auto`, so any of them can edit files and run commands without confirmation. Codex stays inside its `workspace-write` sandbox. Qwen has no filesystem sandbox at all, because `--safe-mode` only disables extensions, MCP servers and hooks.
 
