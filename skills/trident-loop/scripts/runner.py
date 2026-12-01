@@ -34,11 +34,14 @@ KIMI_CHUNK_CHARS = 40000       # Each part stays below the preview limit with ma
 KIMI_CHUNK_LINES = 700         # Kimi's Read also paginates by line count.
 KIMI_DENIED_TOOLS = ("Agent", "Skill", "WebSearch", "FetchURL", "CronCreate", "CronDelete",
                      "CronList", "TaskList", "TaskOutput", "TaskStop", "EnterPlanMode", "ExitPlanMode")
-# qwen-code review/inspect: the CLI enforces --exclude-tools; the runner also
-# audits every functionCall name in the stream-json transcript against this deny
-# list, so a failed exclusion is a refused run, not a silent escape.
-QWEN_DENIED_TOOLS = ("shell", "write", "edit", "web_fetch", "webfetch", "web_search",
-                     "websearch", "memory", "delegate", "spawn_agent")
+# qwen-code review/inspect: the CLI enforces --exclude-tools with the real tool
+# names; the runner also audits every tool_use name in the stream-json transcript
+# against this allowlist, so a renamed or new tool refuses the run.
+QWEN_REVIEW_TOOLS = ("read_file", "grep_search", "glob")
+QWEN_EXCLUDED_TOOLS = ("run_shell_command", "write_file", "edit", "notebook_edit", "web_fetch",
+                       "agent", "send_message", "cron_create", "cron_delete", "loop_wakeup",
+                       "monitor", "manage_memory", "enter_worktree", "exit_worktree", "autofix_pr",
+                       "skill", "tool_call", "task_stop", "update_goal", "record_artifact")
 # opencode review/inspect: the run uses the built-in "plan" agent (writes and
 # bash are "ask", and a non-interactive run auto-rejects asks, failing closed);
 # the runner also audits every tool_use name in the --format json stream against
@@ -682,7 +685,8 @@ def _qwen_info(mode: str) -> dict:
     if mode == "build":
         return {"approval_mode": "yolo", "safe_mode": True}
     return {"approval_mode": "plan", "safe_mode": True,
-            "excluded_tools": ["shell", "write", "edit"]}
+            "allowed_tools": list(QWEN_REVIEW_TOOLS),
+            "excluded_tools": list(QWEN_EXCLUDED_TOOLS)}
 
 
 def _qwen_command(mode: str, run_dir: Path, model=None, effort=None, session=None) -> list[str]:
@@ -695,7 +699,7 @@ def _qwen_command(mode: str, run_dir: Path, model=None, effort=None, session=Non
         raise RunError("qwen-code has no per-call effort flag. Remove --effort.")
     args = ["-p", "--output-format", "stream-json", "--safe-mode"]
     args += (["--approval-mode", "yolo"] if mode == "build" else
-             ["--approval-mode", "plan", "--exclude-tools", "shell,write,edit"])
+             ["--approval-mode", "plan", "--exclude-tools", ",".join(QWEN_EXCLUDED_TOOLS)])
     if session:
         args += ["--resume", session]
     if model:
@@ -703,79 +707,65 @@ def _qwen_command(mode: str, run_dir: Path, model=None, effort=None, session=Non
     return args
 
 
-class QwenParseError(RunError):
-    """A refused qwen run still keeps its tool audit in the record."""
-
-    def __init__(self, message: str, partial: dict):
-        super().__init__(message)
-        self.partial = partial
-
-
 def _parse_qwen_result(mode: str, run_dir: Path, expected_session=None, repo: str = "",
                        roots: list[str] | None = None,
                        session_store: str | None = None) -> dict:
-    """Parse qwen-code stream-json and audit every functionCall against the deny list.
+    """Parse qwen-code stream-json (Claude-style events) and audit every tool_use block.
 
-    Documented event shapes: system/session_start carries session_id, assistant
-    messages carry content parts with functionCalls or text, and a result event
+    One system/init carries session_id, assistant messages carry thinking, text
+    and tool_use blocks, user messages carry tool_result, and one result event
     closes the run. The audit is defense in depth: --exclude-tools is the
-    CLI-enforced boundary, and any denied tool name in the stream fails the run.
+    CLI-enforced boundary, and any tool outside the allowlist fails the run.
     """
-    stdout = (run_dir / "stdout.txt").read_text(encoding="utf-8", errors="replace")
-    try:
-        events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
-    except json.JSONDecodeError as exc:
-        raise RunError("qwen stream-json contains a non-JSON line.") from exc
-    if any(not isinstance(e, dict) for e in events):
-        raise RunError("qwen stream-json contains a non-object event.")
-    if any(e.get("type") == "error" for e in events):
-        raise RunError("qwen reported an error event; inspect the captured diagnostics.")
-    started = [e.get("session_id") for e in events
-               if e.get("type") == "system" and e.get("subtype") == "session_start"]
+    events = _json_lines(run_dir, "qwen", notices_after_result=True)
+    inits = [e for e in events if e.get("type") == "system" and e.get("subtype") == "init"]
     results = [e for e in events if e.get("type") == "result"]
-    if len(started) != 1 or len(results) != 1:
-        raise RunError("Missing or ambiguous qwen session/result event.")
-    session = started[0]
+    if len(inits) != 1 or len(results) != 1:
+        raise RunError("Missing or ambiguous qwen init/result event.")
     result = results[0]
-    if not session or not isinstance(session, str):
-        raise RunError("qwen session_start exposed no session id.")
+    session = inits[0].get("session_id")
+    if not isinstance(session, str) or not session or result.get("session_id") != session:
+        raise RunError("qwen exposed no consistent session id.")
     if expected_session and session != expected_session:
         raise RunError("qwen resumed a different session; refusing its result.")
-    if result.get("subtype") != "success" or result.get("is_error"):
-        raise RunError("qwen did not finish successfully; inspect the captured diagnostics.")
-    denied: list[str] = []
-    final_text = ""
+    tool_calls: dict[str, int] = {}
     for event in events:
-        if event.get("type") != "assistant":
-            continue
-        message = event.get("message") or {}
-        for part in message.get("content") or []:
-            if not isinstance(part, dict):
-                continue
-            if mode != "build":
-                # Builds are supposed to write; the deny audit only guards the
-                # read-only review/inspect boundary.
-                for call in part.get("functionCalls") or []:
-                    name = str(call.get("name", "")).lower().replace("-", "_")
-                    if name in QWEN_DENIED_TOOLS:
-                        denied.append(name)
-            if isinstance(part.get("text"), str) and part["text"].strip():
-                final_text = part["text"]
+        blocks = [event]
+        if event.get("type") == "assistant":
+            blocks = (event.get("message") or {}).get("content") or []
+        for block in blocks:
+            if isinstance(block, dict) and str(block.get("type", "")).endswith("tool_use"):
+                name = str(block.get("name") or "unnamed")
+                tool_calls[name] = tool_calls.get(name, 0) + 1
     partial = {"session_id": session, "usage": result.get("usage"), "observed_models": [],
-               "tool_denials": sorted(set(denied)),
+               "tool_calls": tool_calls, "permission_denials": result.get("permission_denials", []),
                "session_note": "qwen stream-json exposes session_id but no observed model field."}
+    denied = [] if mode == "build" else sorted(set(tool_calls) - set(QWEN_REVIEW_TOOLS))
     if denied:
-        raise QwenParseError("qwen called tools the review boundary excludes: "
-                             + ", ".join(sorted(set(denied))) + ". Refusing the run.", partial)
-    if not final_text:
-        raise QwenParseError("qwen returned no assistant text.", partial)
+        partial["tool_denials"] = denied
+        raise AuditedParseError("qwen called tools outside the allowlist: "
+                                + ", ".join(denied) + ". Refusing the run.", partial)
+    if result.get("subtype") != "success" or result.get("is_error"):
+        raise AuditedParseError("qwen did not finish successfully; inspect the captured diagnostics.",
+                                partial)
+    if mode != "build" and result.get("permission_denials"):
+        calls = []
+        for denial in result["permission_denials"]:
+            denial = denial if isinstance(denial, dict) else {}
+            target = (denial.get("tool_input") or {}).get("file_path", "")
+            calls.append(f"{denial.get('tool_name', 'unknown')} {target}".strip())
+        raise AuditedParseError("qwen denied a permission during the review ("
+                                + "; ".join(calls[:5]) + "). Refusing the run.", partial)
+    text = result.get("result")
+    if not isinstance(text, str) or not text.strip():
+        raise AuditedParseError("qwen returned no result text.", partial)
     if mode != "build":
         try:
-            value = validate_review(parse_kimi_json(final_text))
+            value = validate_review(_closing_json(text))
         except RunError as exc:
-            raise QwenParseError(f"The qwen review is not valid: {exc}", partial) from exc
+            raise AuditedParseError(f"The qwen review is not valid: {exc}", partial) from exc
     else:
-        value = final_text
+        value = text
     return {"response": value, **partial}
 
 
@@ -1399,14 +1389,17 @@ PROFILES: dict[str, dict] = {
         "prepare_run_dir": _deepseek_run_dir,
     },
     "qwen": {
-        # qwen-code (QwenLM fork of the Gemini CLI harness).
+        # qwen-code (QwenLM fork of the Gemini CLI harness). Surface read from
+        # 0.29.1; older CLIs are refused instead of guessing flag compatibility.
         "executable": "qwen",
-        "npm_entry": None,  # package layout not pinned: use --cli with an absolute path on Windows
+        "npm_entry": "@qwen-code/qwen-code/cli.js",
         "supports_resume": True,   # --resume <session-id> (project-scoped sessions)
         "session_is_uuid": True,
         "prompt_via_file": False,  # -p accepts the prompt on stdin
-        "root_note": False,
+        "root_note": True,
         "path_audit": False,       # tool names are audited; per-call paths are future hardening
+        "schema_in_prompt": True,  # no structured-output flag
+        "min_version": (0, 29, 1),
         "command": _qwen_command,
         "parse": _parse_qwen_result,
         "info": _qwen_info,

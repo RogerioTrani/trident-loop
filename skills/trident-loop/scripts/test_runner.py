@@ -198,7 +198,7 @@ from pathlib import Path
 
 args = sys.argv[1:]
 if "--version" in args:
-    print("0.50.0-fake")
+    print("0.29.1-fake")
     sys.exit(0)
 
 out = os.environ.get("FAKE_QWEN_ARGV_OUT")
@@ -209,6 +209,9 @@ mode = os.environ.get("FAKE_QWEN_MODE", "ok_review")
 if mode == "fail":
     print("boom", file=sys.stderr)
     sys.exit(1)
+if mode not in ("ok_review", "ok_review_fenced", "denied_tool", "shell_tool",
+                "permission_denied", "error_event", "no_session", "ok_build", "trailing_notice"):
+    raise SystemExit("unknown fake mode " + mode)
 
 prompt = sys.stdin.read()
 assert "PLAN SHA256" in prompt, "reviewer did not receive the runner prompt"
@@ -220,50 +223,43 @@ SESSION = args[args.index("--resume") + 1] if "--resume" in args else "123e4567-
 def emit(event):
     print(json.dumps(event))
 
-def assistant(text=None, calls=None):
-    content = []
-    if calls:
-        content.append({"functionCalls": calls})
-    if text is not None:
-        content.append({"text": text})
+def tool_use(name):
     return {"type": "assistant", "session_id": SESSION,
-            "message": {"role": "model", "content": content}}
+            "message": {"role": "assistant",
+                        "content": [{"type": "tool_use", "id": "call_1", "name": name, "input": {}}]}}
 
-def start():
-    emit({"type": "system", "subtype": "session_start", "session_id": SESSION})
-
-def finish():
-    emit({"type": "result", "subtype": "success", "session_id": SESSION})
-
-if mode == "ok_review":
-    start()
-    emit(assistant(calls=[{"name": "read", "args": {"path": "PLAN.md"}}]))
-    emit(assistant(text=REVIEW))
-    finish()
-elif mode == "ok_review_fenced":
-    start()
-    emit(assistant(text="```json\n" + REVIEW + "\n```"))
-    finish()
-elif mode == "denied_tool":
-    start()
-    emit(assistant(calls=[{"name": "write", "args": {"path": "evil.txt"}}]))
-    emit(assistant(text=REVIEW))
-    finish()
-elif mode == "error_event":
-    start()
-    emit({"type": "error", "message": "provider exploded"})
-    finish()
-elif mode == "no_session":
-    emit({"type": "system", "subtype": "session_start"})
-    emit(assistant(text=REVIEW))
-    finish()
-elif mode == "ok_build":
-    start()
-    emit(assistant(calls=[{"name": "write", "args": {"path": "out.txt"}}]))
-    emit(assistant(text="Report: wrote the file. Proof not run by builder."))
-    finish()
+if mode == "no_session":
+    emit({"type": "system", "subtype": "init", "tools": []})
 else:
-    raise SystemExit("unknown fake mode " + mode)
+    emit({"type": "system", "subtype": "init", "session_id": SESSION,
+          "tools": ["read_file", "grep_search", "glob"], "permission_mode": "plan",
+          "qwen_code_version": "0.29.1"})
+
+if mode in ("ok_review", "trailing_notice"):
+    emit(tool_use("read_file"))
+    emit({"type": "user", "session_id": SESSION,
+          "message": {"role": "user",
+                      "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "plan"}]}})
+    emit({"type": "assistant", "session_id": SESSION,
+          "message": {"role": "assistant",
+                      "content": [{"type": "thinking", "thinking": "checked the plan"},
+                                  {"type": "text", "text": REVIEW}]}})
+elif mode == "denied_tool":
+    emit(tool_use("write_file"))
+elif mode == "shell_tool":
+    emit(tool_use("run_shell_command"))
+elif mode == "ok_build":
+    emit(tool_use("write_file"))
+
+text = {"ok_review_fenced": "```json\n" + REVIEW + "\n```",
+        "ok_build": "Report: wrote the file. Proof not run by builder."}.get(mode, REVIEW)
+emit({"type": "result",
+      "subtype": "error_during_execution" if mode == "error_event" else "success",
+      "is_error": mode == "error_event", "result": text, "session_id": SESSION,
+      "usage": {"input_tokens": 10, "output_tokens": 5},
+      "permission_denials": [{"tool_name": "run_shell_command"}] if mode == "permission_denied" else []})
+if mode == "trailing_notice":
+    print("Skill command '/review' was renamed to '/review1' because it conflicts.")
 '''
 
 
@@ -977,13 +973,26 @@ class QwenReviewTests(QwenHarness):
         self.assertEqual(record["status"], "completed")
         self.assertEqual(record["response"]["verdict"], "APPROVED")
         self.assertEqual(record["session_id"], "123e4567-e89b-12d3-a456-426614174000")
+        self.assertEqual(record["tool_calls"], {"read_file": 1})
+        self.assertEqual(record["usage"], {"input_tokens": 10, "output_tokens": 5})
         self.assertEqual(record["qwen"]["approval_mode"], "plan")
-        self.assertEqual(record["qwen"]["excluded_tools"], ["shell", "write", "edit"])
+        self.assertEqual(record["qwen"]["allowed_tools"], ["read_file", "grep_search", "glob"])
         argv = self.fake_argv()
         self.assertEqual(argv[:2], ["-p", "--output-format"])
         self.assertIn("stream-json", argv)
         self.assertIn("--safe-mode", argv)
-        self.assertEqual(argv[argv.index("--exclude-tools") + 1], "shell,write,edit")
+        excluded = argv[argv.index("--exclude-tools") + 1].split(",")
+        self.assertIn("run_shell_command", excluded)
+        self.assertIn("write_file", excluded)
+        self.assertIn("edit", excluded)
+        self.assertNotIn("shell", excluded)
+
+    def test_review_prompt_carries_schema_and_repo_root(self):
+        code, record, err = self.run_cli("review", "--host", "claude", "--provider", "qwen")
+        self.assertEqual(code, 0, err)
+        prompt = Path(record["artifacts"], "prompt.txt").read_text(encoding="utf-8")
+        self.assertIn('"required":["verdict"', prompt)
+        self.assertIn("REPO ROOT (absolute)", prompt)
 
     def test_fenced_json_is_accepted(self):
         code, record, err = self.run_cli("review", "--host", "claude", "--provider", "qwen",
@@ -998,25 +1007,46 @@ class QwenReviewTests(QwenHarness):
         argv = self.fake_argv()
         self.assertEqual(argv[argv.index("-m") + 1], "qwen3-coder")
 
-    def test_denied_tool_fails_but_keeps_the_audit(self):
+    def test_tool_outside_allowlist_fails_but_keeps_the_audit(self):
         code, record, err = self.run_cli("review", "--host", "claude", "--provider", "qwen",
                                          mode="denied_tool")
         self.assertEqual(code, 1)
-        self.assertIn("excludes", record["error"])
-        self.assertEqual(record["tool_denials"], ["write"])
+        self.assertIn("outside the allowlist", record["error"])
+        self.assertEqual(record["tool_denials"], ["write_file"])
         self.assertNotIn("response", record, "a run that escaped the boundary must not produce a verdict")
 
-    def test_error_event_fails(self):
+    def test_shell_tool_is_refused(self):
+        code, record, err = self.run_cli("review", "--host", "claude", "--provider", "qwen",
+                                         mode="shell_tool")
+        self.assertEqual(code, 1)
+        self.assertIn("outside the allowlist", record["error"])
+        self.assertEqual(record["tool_denials"], ["run_shell_command"])
+        self.assertNotIn("response", record)
+
+    def test_permission_denial_refuses_the_review(self):
+        code, record, err = self.run_cli("review", "--host", "claude", "--provider", "qwen",
+                                         mode="permission_denied")
+        self.assertEqual(code, 1)
+        self.assertIn("denied a permission during the review (run_shell_command", record["error"])
+        self.assertNotIn("response", record)
+
+    def test_plain_text_notice_after_the_result_is_ignored(self):
+        code, record, err = self.run_cli("review", "--host", "claude", "--provider", "qwen",
+                                         mode="trailing_notice")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(record["response"]["verdict"], "APPROVED")
+
+    def test_error_result_fails(self):
         code, record, err = self.run_cli("review", "--host", "claude", "--provider", "qwen",
                                          mode="error_event")
         self.assertEqual(code, 1)
-        self.assertIn("error event", record["error"])
+        self.assertIn("did not finish successfully", record["error"])
 
     def test_missing_session_fails(self):
         code, record, err = self.run_cli("review", "--host", "claude", "--provider", "qwen",
                                          mode="no_session")
         self.assertEqual(code, 1)
-        self.assertIn("no session id", record["error"])
+        self.assertIn("session id", record["error"])
 
     def test_effort_is_refused(self):
         code, record, err = self.run_cli("review", "--host", "claude", "--provider", "qwen",
@@ -1050,9 +1080,12 @@ class QwenBuildTests(QwenHarness):
                                          "--unreviewed-spec", "--proof", "echo ok", mode="ok_build")
         self.assertEqual(code, 0, err)
         self.assertEqual(record["qwen"]["approval_mode"], "yolo")
+        self.assertEqual(record["tool_calls"], {"write_file": 1})
         argv = self.fake_argv()
         self.assertNotIn("--exclude-tools", argv)
         self.assertIn("Report:", record["response"])
+        prompt = Path(record["artifacts"], "prompt.txt").read_text(encoding="utf-8")
+        self.assertNotIn('"required":["verdict"', prompt)
 
 
 class OpenCodeHarness(unittest.TestCase):
