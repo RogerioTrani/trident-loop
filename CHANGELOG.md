@@ -2,7 +2,7 @@
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.12.1] - 2026-12-01
 
 ### Fixed
 - Launcher: DeepSeek npm entry pinned to `@deepseek-ai/dsh/lib/bin.js`; Windows `.cmd`/`.bat`/`.ps1` shims resolved to the npm entry in both global and npx/local layouts; `.js` entries launched through Node on every OS; not-on-PATH errors name the searched executable.
