@@ -57,16 +57,23 @@ OPENCODE_PASTE_MODEL = "opencode/beam-free"
 QODER_REVIEW_TOOLS = ("Read", "Grep", "Glob")
 # qodercli 1.1.97 keeps these registered even with --tools (seen in a live run).
 QODER_DENIED_TOOLS = ("mcp_call", "mcp_get", "mcp_list")
+# qodercli sometimes returns coverage/limitations as a single string (live run).
+QODER_REVIEW_NOTE = ("coverage and limitations are JSON arrays of strings.\n")
 ANTIGRAVITY_REVIEW_TOOLS = ("view_file", "read_file", "list_dir", "grep_search",
                             "find_by_name", "finish")
 # agy 1.5.20 lists files through run_command unless told otherwise (live run).
-ANTIGRAVITY_REVIEW_NOTE = ("List, search and read files only with list_dir, find_by_name, "
-                           "grep_search and view_file. Never use run_command or any other "
-                           "tool: one such call discards this whole review. Open the relevant "
-                           "files with these tools before answering; a review with no recorded "
-                           "read is discarded.\n")
+ANTIGRAVITY_REVIEW_NOTE = ("Open files by name with view_file (named read_file in some versions); "
+                           "use list_dir, find_by_name and grep_search only if they are available, "
+                           "and when they are not, report as a limitation that callers could not be "
+                           "searched. Never use run_command or any other tool, since one such call "
+                           "discards the whole review. Open the relevant files before answering, "
+                           "since a review with no recorded read is discarded.\n")
 ANTIGRAVITY_STEP_TYPES = ("user_input", "system_message", "agent_response", "checkpoint", "tool",
                           "finish")
+# dsh's shipped headless profile disables the credential store, so the runner
+# re-enables it per run through a patch file written into the run artifacts.
+# The runner never reads, copies or prints the key or .credentials.yaml.
+DEEPSEEK_CREDENTIALS_PATCH = "- id: credentials\n  disabled: false\n"
 REVIEW_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {
@@ -155,12 +162,23 @@ def cli_prefix(provider: str, override: str | None = None) -> list[str]:
     executable = override or (default_cli and default_cli()) or shutil.which(
         provider_profile(provider).get("executable", provider))
     if not executable:
-        raise RunError(f"{provider} is not on PATH. Install and authenticate its CLI first.")
+        executable_name = provider_profile(provider).get("executable", provider)
+        raise RunError(f"{provider} ({executable_name}) is not on PATH. Install and authenticate its CLI first.")
     path = Path(executable)
+    if path.suffix.lower() == ".js":
+        node = shutil.which("node")
+        if not node:
+            raise RunError("node is not on PATH. Install Node.js to launch this CLI.")
+        return [node, str(path)]
     if os.name == "nt" and path.suffix.lower() in (".cmd", ".bat", ".ps1"):
         npm_entry = provider_profile(provider).get("npm_entry")
-        entry = path.parent / "node_modules" / npm_entry if npm_entry else None
-        if entry and entry.is_file():
+        entries = []
+        if npm_entry:
+            entries.append(path.parent / "node_modules" / npm_entry)
+            if path.parent.name == ".bin":
+                entries.append(path.parent.parent / npm_entry)
+        entry = next((e for e in entries if e.is_file()), None)
+        if entry is not None:
             # A bun-compiled native launcher (e.g. opencode.exe) needs no node.
             if entry.suffix.lower() == ".exe":
                 return [str(entry)]
@@ -614,7 +632,49 @@ def _version_tuple(text: str) -> tuple[int, ...]:
 def _deepseek_env(mode: str):
     """dsh binds its permission preset to the process (DSH_PERMISSION_MODE), not to a flag."""
     permission = "workspace-write" if mode == "build" else "read-only"
-    return {"DSH_PERMISSION_MODE": permission}, {"permission_mode": permission}
+    return {"DSH_PERMISSION_MODE": permission}, {"permission_mode": permission,
+                                                "credential_store": True}
+
+
+def _deepseek_run_dir(run_dir: Path, mode: str) -> None:
+    """Write the per-run patch that re-enables dsh's credential store. Never touches ~/.dsh."""
+    (run_dir / "credentials.patch.yml").write_text(DEEPSEEK_CREDENTIALS_PATCH, encoding="utf-8")
+
+
+def _deepseek_exit_detail(run_dir: Path) -> str:
+    """Extract an error code and message from stdout.txt for a failed dsh run."""
+    try:
+        lines = (run_dir / "stdout.txt").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        # look for reason.kind == "error"
+        reason = None
+        if event.get("type") == "final":
+            reason = event.get("reason")
+        elif event.get("type") == "status" and event.get("phase") == "turn_end":
+            reason = event.get("reason")
+        if not isinstance(reason, dict) or reason.get("kind") != "error":
+            continue
+        err = reason.get("error")
+        if not isinstance(err, dict):
+            continue
+        code = err.get("code")
+        message = err.get("message")
+        if not isinstance(code, str) or not isinstance(message, str):
+            continue
+        message = message[:300]
+        return f"{code}: {message}"
+    return ""
 
 
 def _qwen_info(mode: str) -> dict:
@@ -720,12 +780,12 @@ def _parse_qwen_result(mode: str, run_dir: Path, expected_session=None, repo: st
 
 
 def _deepseek_command(mode: str, run_dir: Path, model=None, effort=None, session=None) -> list[str]:
-    # Built-in headless surface documented for 0.1.6-alpha.1 and later: --json
-    # projection, prompt on stdin, --session-id continuation. No per-call
+    # Built-in headless surface documented for 0.2.x and later: NDJSON stream,
+    # prompt on stdin, --session-id continuation. No per-call
     # effort flag exists on this CLI.
     if effort:
         raise RunError("The DeepSeek harness has no per-call effort flag. Remove --effort.")
-    args = ["--profile", "headless", "--json"]
+    args = ["--profile", "headless", "--patch", str(run_dir / "credentials.patch.yml"), "--json"]
     if session:
         args += ["--session-id", session]
     if model:
@@ -736,40 +796,67 @@ def _deepseek_command(mode: str, run_dir: Path, model=None, effort=None, session
 def _parse_deepseek_result(mode: str, run_dir: Path, expected_session=None, repo: str = "",
                            roots: list[str] | None = None,
                            session_store: str | None = None) -> dict:
-    """Parse the built-in headless --json projection.
+    """Parse the dsh 0.2.x newline-delimited JSON stream.
 
-    Documented shape: {"sessionId", "finalResponse", "finishReason"}. sessionId
-    is the harness's own id (not necessarily a UUID) and continuation requires
-    the same cwd and profile, which the runner guarantees by launching in the
-    repo. There is no stream-json tool surface, so no per-tool audit is
-    possible: the read-only sandbox preset is the boundary (see runtime.md).
+    Event types: session, status, thinking, text, tool_call, tool_result, final.
+    A successful turn ends with a final event whose reason is {"kind":"completed"}
+    and whose text is the whole answer.
     """
-    try:
-        envelope = json.loads((run_dir / "stdout.txt").read_text(encoding="utf-8", errors="replace"))
-    except json.JSONDecodeError as exc:
-        raise RunError("The DeepSeek harness did not print its --json projection.") from exc
-    if not isinstance(envelope, dict):
-        raise RunError("The DeepSeek harness JSON projection is not an object.")
-    if envelope.get("finishReason") != "completed":
-        raise RunError("The DeepSeek harness did not complete the turn; inspect the captured diagnostics.")
-    session = envelope.get("sessionId")
-    if not isinstance(session, str) or not session.strip():
-        raise RunError("The DeepSeek harness returned no session id.")
+    stdout = (run_dir / "stdout.txt").read_text(encoding="utf-8", errors="replace")
+    events = []
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise RunError("DeepSeek stream contains a non-JSON line; inspect stdout.txt.") from exc
+        if not isinstance(event, dict):
+            raise RunError("DeepSeek stream contains a non-object event.")
+        events.append(event)
+    sessions = [e for e in events if e.get("type") == "session"]
+    finals = [e for e in events if e.get("type") == "final"]
+    if len(sessions) != 1 or len(finals) != 1:
+        raise RunError("Missing or ambiguous DeepSeek session/final event.")
+    session_event = sessions[0]
+    final_event = finals[0]
+    session = session_event.get("sessionId")
+    final_session = final_event.get("sessionId")
+    if not (isinstance(session, str) and session.strip()
+            and isinstance(final_session, str) and final_session.strip()):
+        raise RunError("DeepSeek stream returned no session id.")
+    if session != final_session:
+        raise RunError("DeepSeek stream returned a mismatched session id.")
     if expected_session and session != expected_session:
-        raise RunError("The DeepSeek harness continued a different session; refusing its result.")
-    text = envelope.get("finalResponse")
+        raise RunError("DeepSeek continued a different session; refusing its result.")
+    reason = final_event.get("reason") or {}
+    if not isinstance(reason, dict) or reason.get("kind") != "completed":
+        code = ""
+        err = reason.get("error") if isinstance(reason, dict) else None
+        if isinstance(err, dict) and err.get("code"):
+            code = f" {err.get('code')}"
+        raise RunError(f"The DeepSeek harness did not complete the turn{code}; "
+                       "inspect the captured diagnostics.")
+    text = final_event.get("text")
     if not isinstance(text, str) or not text.strip():
         raise RunError("The DeepSeek harness returned an empty final response.")
+    tool_calls: dict[str, int] = {}
+    for event in events:
+        if event.get("type") == "tool_call":
+            name = event.get("tool")
+            if isinstance(name, str) and name:
+                tool_calls[name] = tool_calls.get(name, 0) + 1
     if mode != "build":
         try:
-            value = validate_review(parse_kimi_json(text))
+            value = validate_review(_closing_json(text))
         except RunError as exc:
             raise RunError(f"The DeepSeek harness review is not valid: {exc}") from exc
     else:
         value = text
     return {"session_id": session, "response": value,
-            "usage": envelope.get("usage"), "observed_models": [],
-            "session_note": "dsh --json exposes sessionId but no per-call model identity."}
+            "usage": None, "observed_models": [],
+            "tool_calls": tool_calls,
+            "session_note": "dsh NDJSON exposes sessionId but no per-call model identity."}
 
 
 def check_approval(record: dict, plan: Path, repo: Path) -> None:
@@ -1118,7 +1205,12 @@ def _parse_qoder_result(mode: str, run_dir: Path, expected_session=None, repo: s
         raise AuditedParseError("qoder returned no result text.", partial)
     if mode != "build":
         try:
-            value = validate_review(_closing_json(text))
+            parsed = _closing_json(text)
+            if isinstance(parsed, dict):
+                for key in ("coverage", "limitations"):
+                    if isinstance(parsed.get(key), str) and parsed[key].strip():
+                        parsed[key] = [parsed[key]]
+            value = validate_review(parsed)
         except RunError as exc:
             raise AuditedParseError(f"The qoder review is not valid: {exc}", partial) from exc
     else:
@@ -1291,16 +1383,20 @@ PROFILES: dict[str, dict] = {
         # DeepSeek Harness (dsh), MIT. Developer preview: expect breaking
         # changes; min_version guards the documented headless surface.
         "executable": "dsh",
-        "npm_entry": None,  # Windows .cmd shim unresolved: install the native launcher
+        "npm_entry": "@deepseek-ai/dsh/lib/bin.js",
         "supports_resume": True,   # --session-id continuation (same cwd and profile)
         "session_is_uuid": False,  # dsh session ids are harness names, not UUIDs
-        "prompt_via_file": False,  # 0.1.6-alpha.1 added the stdin pipe
-        "root_note": False,
-        "path_audit": False,       # no stream-json tool surface; the sandbox preset is the boundary
-        "min_version": (0, 1, 6),
+        "prompt_via_file": False,  # 0.2.x reads the prompt from stdin
+        "root_note": True,        # DeepSeek resolves absolute paths literally
+        "path_audit": False,       # tool calls are counted, not audited; the sandbox preset is the boundary
+        "schema_in_prompt": True,  # no structured-output flag
+        "min_version": (0, 2, 2),
+        "find_version": True,
         "env": _deepseek_env,
         "command": _deepseek_command,
         "parse": _parse_deepseek_result,
+        "exit_detail": _deepseek_exit_detail,
+        "prepare_run_dir": _deepseek_run_dir,
     },
     "qwen": {
         # qwen-code (QwenLM fork of the Gemini CLI harness).
@@ -1355,6 +1451,7 @@ PROFILES: dict[str, dict] = {
         "prompt_via_file": False,  # -p reads the prompt from stdin
         "root_note": True,         # a live review tried to read ~/.gitconfig
         "path_audit": False,
+        "review_note": QODER_REVIEW_NOTE,
         "min_version": (1, 1, 97),
         "schema_in_prompt": True,  # no structured-output flag
         "command": _qoder_command,
@@ -1571,7 +1668,16 @@ def run(args) -> int:
                 shutil.rmtree(cwd, ignore_errors=True)
         record["exit_code"] = code
         if code:
-            raise RunError(f"{provider} exited {code}; inspect stdout.txt and stderr.txt.")
+            message = f"{provider} exited {code}; inspect stdout.txt and stderr.txt."
+            detail_fn = provider_profile(provider).get("exit_detail")
+            if detail_fn:
+                try:
+                    detail = detail_fn(run_dir)
+                except Exception:
+                    detail = ""
+                if detail:
+                    message = message + " " + detail
+            raise RunError(message)
         record.update(parse_result(provider, args.mode, run_dir, resume_session, repo=str(repo),
                                    roots=kimi_roots(repo, plan, run_dir) if profile["path_audit"] else None,
                                    session_store=kimi_session_store() if profile["path_audit"] else None))

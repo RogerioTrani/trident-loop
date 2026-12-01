@@ -2,6 +2,20 @@
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- Launcher: DeepSeek npm entry pinned to `@deepseek-ai/dsh/lib/bin.js`; Windows `.cmd`/`.bat`/`.ps1` shims resolved to the npm entry in both global and npx/local layouts; `.js` entries launched through Node on every OS; not-on-PATH errors name the searched executable.
+- dsh 0.2.x output: `_parse_deepseek_result` rewritten for the newline-delimited JSON stream (`session`, `status`, `thinking`, `text`, `tool_call`, `tool_result`, `final`), with strict event counts, session id checks, completion and non-empty final response validation, tool-call counts, and `min_version` raised to 0.2.2 with `find_version`.
+- Non-zero CLI exits: `run()` appends an optional profile `exit_detail` result (DeepSeek returns `<code>: <message>` from the failing event, message cut to 300 characters).
+- Qoder review parsing: a non-blank string in `coverage` or `limitations` is accepted and recorded as a one-item list.
+- DeepSeek headless runs now re-enable the credential store per run through a patch file, so a key saved in the dsh web Models page is used instead of failing with `MISSING_CREDENTIAL`.
+- DeepSeek prompts now carry the review schema and the repository root, and prose followed by one closing JSON object is accepted.
+
+### Changed
+- Antigravity reviewer note: instructs opening files by name with `view_file`, using `list_dir`/`find_by_name`/`grep_search` only when available, never using `run_command`, and opening relevant files before answering.
+- Documentation: DeepSeek, Antigravity and Qwen sections of `runtime.md` updated with the new live-verification notes and DeepSeek 0.2.x launch details.
+
 ## [0.12.0] - 2026-11-30
 
 ### Added
