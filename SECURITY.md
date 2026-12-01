@@ -20,6 +20,8 @@ The OpenCode `plan` agent's permission asks did not reliably stop tool calls in 
 
 Qoder and Antigravity have been live-tested only for plan review, and user-level settings of both still apply during a review. For Antigravity the audit detects after the fact: a user rule that pre-approves writes, commands or network access lets that call happen before the run is refused.
 
+DeepSeek (`dsh`) ships a headless profile that disables its credential store, so the runner re-enables the store for each run with a patch file and a key saved in the dsh web UI is loaded; the runner never reads or copies the key. The `read-only` preset is not isolation: on Windows it still lets the model run read-only shell commands (writes were denied in a live test), and the credential file is readable by the same user.
+
 In build mode the builder writes to your working tree without asking before each action. Codex runs with `approval_policy="never"`, Qwen with `--approval-mode yolo` and OpenCode with `--auto`, so any of them can edit files and run commands without confirmation. Codex stays inside its `workspace-write` sandbox. Qwen has no filesystem sandbox at all, because `--safe-mode` only disables extensions, MCP servers and hooks.
 
 Use build mode only:
@@ -30,7 +32,7 @@ Use build mode only:
 
 Review and inspection are read-only, but they still send repository content to the provider that runs them. Don't delegate code you are not allowed to share with that provider.
 
-The runner never calls hosted APIs and never reads or stores API keys. Each CLI handles its own sign-in. Boundary details and the verification status of each provider are in [`skills/trident-loop/references/runtime.md`](skills/trident-loop/references/runtime.md).
+The runner never calls hosted APIs and never reads, copies, or stores API keys; re-enabling a CLI's credential store with a patch file (as it does for DeepSeek) is not reading the key. Each CLI handles its own sign-in. Boundary details and the verification status of each provider are in [`skills/trident-loop/references/runtime.md`](skills/trident-loop/references/runtime.md).
 
 ## Reporting a vulnerability
 

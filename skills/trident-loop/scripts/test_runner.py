@@ -115,7 +115,7 @@ from pathlib import Path
 
 args = sys.argv[1:]
 if "--version" in args:
-    print(os.environ.get("FAKE_DSH_VERSION", "0.1.6-alpha.1-fake"))
+    print(os.environ.get("FAKE_DSH_VERSION", "0.2.2-rc.5-fake"))
     sys.exit(0)
 
 out = os.environ.get("FAKE_DSH_ARGV_OUT")
@@ -137,26 +137,59 @@ assert "PLAN SHA256" in prompt, "reviewer did not receive the runner prompt"
 REVIEW = json.dumps({"verdict": "APPROVED", "summary": "ok", "findings": [],
                      "coverage": ["PLAN.md"], "limitations": []})
 
-if mode == "ok_review":
+session = args[args.index("--session-id") + 1] if "--session-id" in args else "session-ds-new"
+
+def ev(obj):
+    print(json.dumps(obj))
+
+if mode == "missing_credential":
+    ev({"type": "session", "sessionId": session})
+    ev({"type": "status", "phase": "turn_start", "turn": 1})
+    ev({"type": "status", "phase": "turn_end", "turn": 1,
+        "reason": {"kind": "error", "error": {"message": "no API key for provider route",
+                                            "code": "MISSING_CREDENTIAL"}}})
+    ev({"type": "final", "sessionId": session,
+        "reason": {"kind": "error", "error": {"message": "no API key for provider route",
+                                            "code": "MISSING_CREDENTIAL"}},
+        "text": ""})
+    sys.exit(1)
+elif mode == "incomplete":
+    ev({"type": "session", "sessionId": session})
+    ev({"type": "final", "sessionId": session,
+        "reason": {"kind": "error", "error": {"message": "max tokens", "code": "MAX_TOKENS"}},
+        "text": "partial"})
+    sys.exit(0)
+elif mode == "no_session":
+    ev({"type": "session"})
+    ev({"type": "final", "sessionId": session,
+        "reason": {"kind": "completed"}, "text": REVIEW})
+    sys.exit(0)
+elif mode == "not_json":
+    print("this is not json")
+    sys.exit(0)
+elif mode == "two_finals":
+    ev({"type": "session", "sessionId": session})
+    ev({"type": "final", "sessionId": session, "reason": {"kind": "completed"}, "text": REVIEW})
+    ev({"type": "final", "sessionId": session, "reason": {"kind": "completed"}, "text": REVIEW})
+    sys.exit(0)
+elif mode == "tool_call":
+    ev({"type": "session", "sessionId": session})
+    ev({"type": "tool_call", "tool": "Read", "callId": "c1", "input": {}})
+    ev({"type": "final", "sessionId": session, "reason": {"kind": "completed"}, "text": REVIEW})
+    sys.exit(0)
+elif mode == "ok_review":
     final = REVIEW
 elif mode == "ok_review_fenced":
     final = "```json\n" + REVIEW + "\n```"
 elif mode == "ok_build":
     final = "Report: wrote the file. Proof not run by builder."
-elif mode == "incomplete":
-    print(json.dumps({"sessionId": "session-ds", "finalResponse": "partial", "finishReason": "max-tokens"}))
-    sys.exit(0)
-elif mode == "no_session":
-    print(json.dumps({"finalResponse": REVIEW, "finishReason": "completed"}))
-    sys.exit(0)
-elif mode == "not_json":
-    print("this is not json")
-    sys.exit(0)
 else:
     raise SystemExit("unknown fake mode " + mode)
 
-session = args[args.index("--session-id") + 1] if "--session-id" in args else "session-ds-new"
-print(json.dumps({"sessionId": session, "finalResponse": final, "finishReason": "completed"}))
+if mode in ("ok_review", "ok_review_fenced", "ok_build"):
+    ev({"type": "session", "sessionId": session})
+    ev({"type": "final", "sessionId": session, "reason": {"kind": "completed"}, "text": final})
+    sys.exit(0)
 '''
 
 FAKE_QWEN = r'''
@@ -784,8 +817,21 @@ class DeepSeekReviewTests(DeepSeekHarness):
         self.assertEqual(self.fake_env()["DSH_PERMISSION_MODE"], "read-only")
         argv = self.fake_argv()
         self.assertEqual(argv[:2], ["--profile", "headless"])
+        self.assertEqual(argv[2], "--patch")
+        patch_path = Path(argv[3])
+        self.assertTrue(patch_path.is_file())
+        self.assertEqual(patch_path.read_text(encoding="utf-8"), runner.DEEPSEEK_CREDENTIALS_PATCH)
+        self.assertTrue(str(patch_path).startswith(str(self.artifacts)))
         self.assertIn("--json", argv)
         self.assertNotIn("--session-id", argv)
+        self.assertTrue(record["deepseek"].get("credential_store"))
+
+    def test_review_prompt_carries_schema_and_repo_root(self):
+        code, record, err = self.run_cli("review", "--host", "claude", "--provider", "deepseek")
+        self.assertEqual(code, 0, err)
+        prompt = Path(record["artifacts"], "prompt.txt").read_text(encoding="utf-8")
+        self.assertIn('"required":["verdict"', prompt)
+        self.assertIn("REPO ROOT (absolute)", prompt)
 
     def test_fenced_json_is_accepted(self):
         code, record, err = self.run_cli("review", "--host", "claude", "--provider", "deepseek",
@@ -816,11 +862,11 @@ class DeepSeekReviewTests(DeepSeekHarness):
         code, record, err = self.run_cli("review", "--host", "claude", "--provider", "deepseek",
                                          mode="not_json")
         self.assertEqual(code, 1)
-        self.assertIn("--json projection", record["error"])
+        self.assertIn("non-JSON line", record["error"])
 
     def test_old_cli_version_is_refused_before_launch(self):
         self.argv_out.unlink(missing_ok=True)
-        os.environ["FAKE_DSH_VERSION"] = "0.1.5-rc.2-fake"
+        os.environ["FAKE_DSH_VERSION"] = "0.1.6-rc.2-fake"
         self.addCleanup(os.environ.pop, "FAKE_DSH_VERSION", None)
         code, record, err = self.run_cli("review", "--host", "claude", "--provider", "deepseek")
         self.assertEqual(code, 1)
@@ -844,6 +890,25 @@ class DeepSeekReviewTests(DeepSeekHarness):
         argv = self.fake_argv()
         self.assertEqual(argv[argv.index("--session-id") + 1], first["session_id"])
         self.assertEqual(second["session_id"], first["session_id"])
+
+    def test_tool_call_is_counted(self):
+        code, record, err = self.run_cli("review", "--host", "claude", "--provider", "deepseek",
+                                         mode="tool_call")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(record["tool_calls"], {"Read": 1})
+
+    def test_missing_credential_fails_with_detail(self):
+        code, record, err = self.run_cli("review", "--host", "claude", "--provider", "deepseek",
+                                         mode="missing_credential")
+        self.assertEqual(code, 1)
+        self.assertIn("MISSING_CREDENTIAL", record["error"])
+        self.assertIn("no API key", record["error"])
+
+    def test_two_finals_fail(self):
+        code, record, err = self.run_cli("review", "--host", "claude", "--provider", "deepseek",
+                                         mode="two_finals")
+        self.assertEqual(code, 1)
+        self.assertIn("Missing or ambiguous", record["error"])
 
 
 class DeepSeekBuildTests(DeepSeekHarness):
@@ -1300,6 +1365,43 @@ class CliPrefixTests(unittest.TestCase):
             self.assertEqual(runner.cli_prefix("opencode"), [str(exe)])
 
 
+class DeepSeekLauncherTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="trident-dsh-"))
+
+    def _make(self, *parts: str) -> Path:
+        path = self.tmp.joinpath(*parts)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("", encoding="utf-8")
+        return path
+
+    def _resolve(self, shim: Path):
+        found = {"dsh": str(shim), "node": "node-fake"}
+        with mock.patch.object(runner.shutil, "which", found.get):
+            return ORIGINAL_CLI_PREFIX("deepseek")
+
+    @unittest.skipIf(os.name != "nt", "npm .cmd shim resolution is Windows-specific")
+    def test_global_npm_layout(self):
+        entry = self._make("node_modules", "@deepseek-ai", "dsh", "lib", "bin.js")
+        self.assertEqual(self._resolve(self._make("dsh.cmd")), ["node-fake", str(entry)])
+
+    @unittest.skipIf(os.name != "nt", "npm .cmd shim resolution is Windows-specific")
+    def test_npx_bin_layout(self):
+        entry = self._make("node_modules", "@deepseek-ai", "dsh", "lib", "bin.js")
+        shim = self._make("node_modules", ".bin", "dsh.cmd")
+        self.assertEqual(self._resolve(shim), ["node-fake", str(entry)])
+
+    def test_explicit_js_entry_runs_through_node(self):
+        entry = self._make("bin.js")
+        with mock.patch.object(runner.shutil, "which", {"node": "node-fake"}.get):
+            self.assertEqual(ORIGINAL_CLI_PREFIX("deepseek", str(entry)), ["node-fake", str(entry)])
+
+    def test_missing_cli_names_the_executable(self):
+        with mock.patch.object(runner.shutil, "which", lambda name: None):
+            with self.assertRaisesRegex(runner.RunError, r"deepseek \(dsh\)"):
+                ORIGINAL_CLI_PREFIX("deepseek")
+
+
 class ClaudeCodexCompatibilityTests(unittest.TestCase):
     """Pins the argv the original runner produced for Claude and Codex."""
 
@@ -1346,6 +1448,12 @@ if mode == "wrong_session":
     sid = "qoder-session-2"
 review = json.dumps({"verdict": "APPROVED", "summary": "ok", "findings": [],
                      "coverage": ["PLAN.md"], "limitations": []})
+if mode == "string_fields":
+    review = json.dumps({"verdict": "APPROVED", "summary": "ok", "findings": [],
+                         "coverage": "PLAN.md", "limitations": "none"})
+if mode == "blank_coverage":
+    review = json.dumps({"verdict": "APPROVED", "summary": "ok", "findings": [],
+                         "coverage": "   ", "limitations": []})
 def emit(e):
     print(json.dumps(e))
 reply = {"prose_first": "I read the files.\n\n" + review,
@@ -1586,6 +1694,21 @@ class QoderTests(_FakeCliHarness, unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(self.fake_argv()[-2:], ["--resume", first["session_id"]])
         self.assert_refused("wrong_session", "different session", "--resume", prior)
+
+    def test_string_fields_become_one_item_lists(self):
+        code, record, err = self.review(mode="string_fields")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(record["response"]["coverage"], ["PLAN.md"])
+        self.assertEqual(record["response"]["limitations"], ["none"])
+
+    def test_blank_coverage_string_is_refused(self):
+        self.assert_refused("blank_coverage", "Invalid coverage list")
+
+    def test_prompt_mentions_arrays_of_strings(self):
+        code, record, err = self.review()
+        self.assertEqual(code, 0, err)
+        prompt = self.stdin_out.read_text(encoding="utf-8")
+        self.assertIn("arrays of strings", prompt)
 
     def test_build_accepts_writes(self):
         code, record, err = self.build()
