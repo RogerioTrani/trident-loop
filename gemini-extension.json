@@ -1,6 +1,6 @@
 {
   "name": "trident-loop",
   "description": "Cross-provider development loop: independent plan review, delegated build, and independent final inspection (Claude, Codex, Kimi, DeepSeek, Qwen, OpenCode, Qoder, Antigravity).",
-  "version": "0.12.0",
+  "version": "0.12.1",
   "contextFileName": "GEMINI.md"
 }

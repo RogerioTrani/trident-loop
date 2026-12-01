@@ -89,7 +89,7 @@ qwen-code (`qwen`, QwenLM's fork of the Gemini CLI harness) has the richest head
 5. **Path scope.** Unlike Kimi, no live run has shown qwen escaping the working directory, so there is no per-call path audit yet; treat that as future hardening. Use a worktree for delegated builds as with every provider.
 6. **Platform.** On Windows, an npm-installed `qwen.cmd` shim cannot be launched safely (`npm_entry` is not pinned); pass `--cli` with an absolute executable path. The optional container sandbox (`--sandbox`, `qwen sandbox`) is a separate control from approvals and is not enabled by the runner.
 
-Live verification status: not live-tested. The event shapes and flags come from the official qwen-code headless documentation; the automated suite uses a fake qwen CLI. The first live run should be a disposable-fixture smoke test with an explicit model, never a production review. With qwen-code 0.29.1 an incomplete subscription login showed up in non-interactive mode only as `session_changed`.
+Live verification status: not live-tested. The event shapes and flags come from the official qwen-code headless documentation; the automated suite uses a fake qwen CLI. The first live run should be a disposable-fixture smoke test with an explicit model, never a production review. With qwen-code 0.29.1 an incomplete subscription login showed up in non-interactive mode only as `session_changed`. On 2026-12-01 qwen-code 0.29.1 also made two sets of small code and documentation edits when launched directly with `--approval-mode auto-edit` and the shell and web tools excluded; the runner's own qwen profile (review, inspect and build) has still not run live.
 
 ## OpenCode
 
