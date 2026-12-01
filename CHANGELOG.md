@@ -11,10 +11,12 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and 
 - Qoder review parsing: a non-blank string in `coverage` or `limitations` is accepted and recorded as a one-item list.
 - DeepSeek headless runs now re-enable the credential store per run through a patch file, so a key saved in the dsh web Models page is used instead of failing with `MISSING_CREDENTIAL`.
 - DeepSeek prompts now carry the review schema and the repository root, and prose followed by one closing JSON object is accepted.
+- qwen-code 0.29.1 profile: rewritten for the Claude-style stream (`system/init`, `tool_use` blocks, closing `result`), with a `read_file,grep_search,glob` allowlist audit, real `--exclude-tools` names, the review schema and repository root in the prompt, `min_version` 0.29.1 and the npm entry pinned to `@qwen-code/qwen-code/cli.js`.
 
 ### Changed
 - Antigravity reviewer note: instructs opening files by name with `view_file`, using `list_dir`/`find_by_name`/`grep_search` only when available, never using `run_command`, and opening relevant files before answering.
 - Documentation: DeepSeek, Antigravity and Qwen sections of `runtime.md` updated with the new live-verification notes and DeepSeek 0.2.x launch details.
+- Live pipeline test on Windows through the runner: dsh reviewed a plan, qwen-code built it and Qoder inspected it; all three completed.
 
 ## [0.12.0] - 2026-11-30
 
