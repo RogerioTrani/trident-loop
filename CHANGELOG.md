@@ -17,6 +17,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and 
 - Antigravity reviewer note: instructs opening files by name with `view_file`, using `list_dir`/`find_by_name`/`grep_search` only when available, never using `run_command`, and opening relevant files before answering.
 - Documentation: DeepSeek, Antigravity and Qwen sections of `runtime.md` updated with the new live-verification notes and DeepSeek 0.2.x launch details.
 - Live pipeline test on Windows through the runner: dsh reviewed a plan, qwen-code built it and Qoder inspected it; all three completed.
+- qwen-code also completed a live plan review and an inspection through the runner.
 
 ## [0.12.0] - 2026-11-30
 
