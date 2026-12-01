@@ -821,7 +821,7 @@ class DeepSeekReviewTests(DeepSeekHarness):
         patch_path = Path(argv[3])
         self.assertTrue(patch_path.is_file())
         self.assertEqual(patch_path.read_text(encoding="utf-8"), runner.DEEPSEEK_CREDENTIALS_PATCH)
-        self.assertTrue(str(patch_path).startswith(str(self.artifacts)))
+        self.assertTrue(patch_path.resolve().is_relative_to(self.artifacts.resolve()))
         self.assertIn("--json", argv)
         self.assertNotIn("--session-id", argv)
         self.assertTrue(record["deepseek"].get("credential_store"))
