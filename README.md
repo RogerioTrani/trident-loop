@@ -90,6 +90,8 @@ OpenCode: install the skill into a directory opencode searches (`.opencode/skill
 python install.py --host opencode        # copies into ~/.config/opencode/skills
 ```
 
+Antigravity: Google allows running the unmodified `agy` CLI headless, also from another harness. trident-loop only launches `agy`; you log in yourself and the runner never touches its credentials (see SECURITY.md).
+
 Qoder CLI and Antigravity CLI: copy the skill with `python install.py --host qoder` or `--host antigravity`.
 
 Any host, by hand: `python install.py --host claude|codex|kimi|qwen|opencode|qoder|antigravity [--dir PATH] [--link]`. The default directories for `claude` (`~/.claude/skills`) and `codex` (`~/.agents/skills`) are verified. The ones for `kimi`, `qwen`, `opencode`, `qoder` and `antigravity` are guesses, so for those use the plugin or extension route, or pass `--dir`.
